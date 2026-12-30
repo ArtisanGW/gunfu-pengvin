@@ -1,0 +1,10 @@
+local handle = string.rep("E", 16)
+local request = mock_last_request
+mock_make_ready(handle)
+mock_tick()
+mock_assert(mock_entities[handle] == true, "reloaded worker lost the active spawn")
+mock_assert(mock_decor[handle] == 0x47554e31, "reloaded worker did not configure the dummy")
+mock_assert(mock_released[request] == true, "reloaded worker did not release the ready request")
+mock_fire("gunfu.dummy.delete", "D1")
+mock_assert(mock_entities[handle] == nil, "reloaded worker did not delete its dummy")
+print("active hot-reload ownership: OK")
