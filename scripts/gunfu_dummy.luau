@@ -196,6 +196,14 @@ local function tag_dummy(handle: any): boolean
 end
 
 local function configure_dummy(handle: any): boolean
+    -- GTA VI 1.0.2.1 tracked async peds can arrive hidden. Restore both the
+    -- entity visibility flag and its alpha before exposing the practice target.
+    if not native_ok("ENTITY::SET_ENTITY_VISIBLE", "h,b->", handle, true) then
+        return false
+    end
+    if not native_ok("ENTITY::SET_ENTITY_ALPHA", "h,i32,b->", handle, 255, false) then
+        return false
+    end
     if not native_ok("ENTITY::SET_ENTITY_AS_MISSION_ENTITY", "h,b,b->", handle, true, true) then
         return false
     end
@@ -263,9 +271,11 @@ local function maintain_dummy(now_ms: number)
     end
 
     -- Gun Fu temporarily changes these flags during a sequence and restores
-    -- them on cleanup. Reassert only the test scenario's stationary flags;
-    -- never reset health here, so weapon damage remains observable.
-    local ok = native_ok("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", dummy_handle, true)
+    -- them on cleanup. Reassert the test scenario's visibility and stationary
+    -- flags; never reset health here, so weapon damage remains observable.
+    local ok = native_ok("ENTITY::SET_ENTITY_VISIBLE", "h,b->", dummy_handle, true)
+        and native_ok("ENTITY::SET_ENTITY_ALPHA", "h,i32,b->", dummy_handle, 255, false)
+        and native_ok("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", dummy_handle, true)
         and native_ok("PED::SET_BLOCKING_OF_NON_TEMPORARY_EVENTS", "h,b->", dummy_handle, true)
         and native_ok("PED::SET_PED_KEEP_TASK", "h,b->", dummy_handle, true)
         and native_ok("PED::SET_PED_CAN_RAGDOLL", "h,b->", dummy_handle, false)

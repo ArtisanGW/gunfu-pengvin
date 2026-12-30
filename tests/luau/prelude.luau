@@ -23,6 +23,8 @@ mock_config_fail = nil
 mock_health = {}
 mock_max_health = {}
 mock_frozen = {}
+mock_visible = {}
+mock_alpha = {}
 mock_decor_hash = 0x476cc6af
 
 local void_natives = {
@@ -103,6 +105,17 @@ local function mock_native(name, signature, ...)
     end
     if mock_config_fail == name then
         error("mock configuration failure: " .. name)
+    end
+    if name == "ENTITY::SET_ENTITY_VISIBLE" then
+        assert(signature == "h,b->", "unexpected SET_ENTITY_VISIBLE signature: " .. signature)
+        mock_visible[args[1]] = args[2]
+        return true
+    end
+    if name == "ENTITY::SET_ENTITY_ALPHA" then
+        assert(signature == "h,i32,b->", "unexpected SET_ENTITY_ALPHA signature: " .. signature)
+        assert(args[3] == false, "dummy alpha must not use the skin flag")
+        mock_alpha[args[1]] = args[2]
+        return true
     end
     if void_natives[name] then
         return true

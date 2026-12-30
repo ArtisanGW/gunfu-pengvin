@@ -6,6 +6,7 @@ TEST_BIN := $(BUILD_DIR)/gunfu_tests
 TRANSPORT_TEST_BIN := $(BUILD_DIR)/transport_tests
 NATIVE_TEST_BIN := $(BUILD_DIR)/native_tests
 TIME_SCALE_TEST_BIN := $(BUILD_DIR)/time_scale_tests
+HUD_TEST_BIN := $(BUILD_DIR)/hud_tests
 LUAU_CLI_DIR ?= $(HOME)/.local/share/gunfu-pengvin/tools/luau-0.751
 GUNFU_SOURCE_ASI ?=
 
@@ -24,6 +25,7 @@ CODEC_HEADERS := include/gunfu/codec.hpp include/gunfu/resources.hpp
 TRANSPORT_HEADERS := include/gunfu/transport.hpp
 NATIVE_HEADERS := src/native.hpp include/gunfu/resources.hpp
 TIME_SCALE_HEADERS := include/gunfu/time_scale.hpp
+HUD_HEADERS := include/gunfu/hud.hpp
 
 .PHONY: all test test-luau inspect clean
 all: $(LIB)
@@ -33,6 +35,8 @@ $(LIB): $(OBJECTS) Makefile exports.map
 
 $(BUILD_DIR)/%.o: src/%.cpp Makefile | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/gunfu.o: $(HUD_HEADERS)
 
 $(BUILD_DIR):
 	mkdir -p $@
@@ -49,11 +53,15 @@ $(NATIVE_TEST_BIN): tests/native_tests.cpp $(NATIVE_HEADERS) Makefile | $(BUILD_
 $(TIME_SCALE_TEST_BIN): tests/time_scale_tests.cpp $(TIME_SCALE_HEADERS) Makefile | $(BUILD_DIR)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) -o $@
 
-test: $(TEST_BIN) $(TRANSPORT_TEST_BIN) $(NATIVE_TEST_BIN) $(TIME_SCALE_TEST_BIN) test-luau
+$(HUD_TEST_BIN): tests/hud_tests.cpp $(HUD_HEADERS) Makefile | $(BUILD_DIR)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $(filter %.cpp,$^) $(LDFLAGS) -o $@
+
+test: $(TEST_BIN) $(TRANSPORT_TEST_BIN) $(NATIVE_TEST_BIN) $(TIME_SCALE_TEST_BIN) $(HUD_TEST_BIN) test-luau
 	./$(TEST_BIN)
 	./$(TRANSPORT_TEST_BIN)
 	./$(NATIVE_TEST_BIN)
 	./$(TIME_SCALE_TEST_BIN)
+	./$(HUD_TEST_BIN)
 	GUNFU_SOURCE_ASI="$(GUNFU_SOURCE_ASI)" PYTHONDONTWRITEBYTECODE=1 python3 -B -m unittest discover -s tests -v
 
 test-luau:

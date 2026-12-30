@@ -10,7 +10,16 @@ mock_assert(mock_registered == true, "integer decoration was not registered")
 mock_assert(mock_health[handle] == 2000, "dummy health was not initialized")
 mock_assert(mock_max_health[handle] == 2000, "dummy max health was not initialized")
 mock_assert(mock_frozen[handle] == true, "dummy was not frozen")
+mock_assert(mock_visible[handle] == true, "dummy visibility was not restored")
+mock_assert(mock_alpha[handle] == 255, "dummy alpha was not restored")
 mock_assert(mock_released[request] == true, "ready request was not released")
+
+mock_visible[handle] = false
+mock_alpha[handle] = 0
+mock_now = 250
+mock_tick()
+mock_assert(mock_visible[handle] == true, "maintenance did not restore visibility")
+mock_assert(mock_alpha[handle] == 255, "maintenance did not restore alpha")
 
 mock_fire("gunfu.dummy.delete", "D1")
 mock_assert(mock_entities[handle] == nil, "delete left the dummy in the world")

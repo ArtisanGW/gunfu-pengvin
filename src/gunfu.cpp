@@ -1,6 +1,7 @@
 #include <pengvin_mod.h>
 
 #include <gunfu/codec.hpp>
+#include <gunfu/hud.hpp>
 #include <gunfu/resources.hpp>
 #include <gunfu/time_scale.hpp>
 #include <gunfu/transport.hpp>
@@ -1366,19 +1367,19 @@ private:
         uint32_t height = 1080;
         if (host_->memory_ext.output_size) host_->memory_ext.output_size(host_->memory_ext.ctx, &width, &height);
         if (width == 0 || height == 0) return;
-        const float ui = std::max(0.75F, static_cast<float>(height) / 1080.0F);
-        const float x = 24.0F * ui;
-        const float y = 24.0F * ui;
-        const float line = 25.0F * ui;
-        const float text_scale = 16.0F * ui;
+        const HudLayout layout = make_hud_layout(height);
+        const float ui = layout.ui;
+        const float x = layout.x;
+        const float y = layout.y;
+        const float text_scale = layout.text_scale;
         const uint32_t background = 0x101820e6U;
         const uint32_t foreground = 0xf4f7fbffU;
         const uint32_t accent = 0x55d6beffU;
         const uint32_t warning = 0xffcc66ffU;
         if (menu_open_) {
             host_->draw2d.rect(host_->draw2d.ctx, x - 10.0F * ui, y - 10.0F * ui,
-                               570.0F * ui, 270.0F * ui, background);
-            draw_text("GUN FU 1.0.4 - native PengVIn port", x, y, text_scale, accent);
+                               570.0F * ui, layout.panel_height(10U), background);
+            draw_text("GUN FU 1.0.4 - native PengVIn port", x, layout.row(0U), text_scale, accent);
             const std::array<std::string, 8> items{
                 std::string("Enabled: ") + (config_bool(config_enabled_, true) ? "yes" : "no"),
                 std::string("Controller (all 4 slots): ") + (config_bool(config_controller_, true) ? "yes" : "no"),
@@ -1390,18 +1391,19 @@ private:
                 "Close",
             };
             for (std::size_t index = 0; index < items.size(); ++index) {
-                const float row_y = y + line * static_cast<float>(index + 1);
+                const float row_y = layout.row(static_cast<uint32_t>(index + 1));
                 draw_text(index == static_cast<std::size_t>(menu_index_) ? "> " : "  ", x, row_y, text_scale, accent);
                 draw_text(items[index], x + 24.0F * ui, row_y, text_scale, foreground);
             }
             draw_text("Arrows/D-pad: change   Enter/A: select   Esc/B: close",
-                      x, y + line * 10.0F, text_scale * 0.85F, foreground);
+                      x, layout.row(10U), text_scale * 0.85F, foreground);
             return;
         }
+        const uint32_t last_row = sequence_active_ && paused_ ? 4U : 3U;
         host_->draw2d.rect(host_->draw2d.ctx, x - 10.0F * ui, y - 10.0F * ui,
-                           760.0F * ui, (sequence_active_ ? 112.0F : 82.0F) * ui, background);
-        draw_text("GUN FU", x, y, text_scale, accent);
-        draw_text(status_, x + 100.0F * ui, y, text_scale * 0.9F, foreground);
+                           760.0F * ui, layout.panel_height(last_row), background);
+        draw_text("GUN FU", x, layout.row(0U), text_scale, accent);
+        draw_text(status_, x, layout.row(1U), text_scale * 0.9F, foreground);
         if (sequence_active_) {
             std::string details = mode_name(mode_);
             if (mode_ == Mode::Execution && active_clip_ >= 0) {
@@ -1418,15 +1420,15 @@ private:
             } else if (mode_ == Mode::Throw) {
                 details += " - B/Space: release";
             }
-            draw_text(details, x, y + line, text_scale * 0.88F, waiting_ ? warning : foreground);
+            draw_text(details, x, layout.row(2U), text_scale * 0.88F, waiting_ ? warning : foreground);
             const std::optional<int> rounds = ammo();
             const std::string ammo_text = !rounds.has_value() ? "Ammo: unavailable" :
                 (*rounds < 0 ? "Ammo: unlimited" : "Ammo: " + std::to_string(*rounds));
-            draw_text(ammo_text, x, y + line * 2.0F, text_scale * 0.85F, foreground);
-            if (paused_) draw_text("PAUSED", x, y + line * 3.0F, text_scale, warning);
+            draw_text(ammo_text, x, layout.row(3U), text_scale * 0.85F, foreground);
+            if (paused_) draw_text("PAUSED", x, layout.row(4U), text_scale, warning);
         } else {
-            draw_text("G / LB+R3: execute    T / LB+L3: throw", x, y + line, text_scale * 0.85F, foreground);
-            draw_text("F7 / LB+View: menu and test scenario", x, y + line * 2.0F, text_scale * 0.85F, foreground);
+            draw_text("G / LB+R3: execute    T / LB+L3: throw", x, layout.row(2U), text_scale * 0.85F, foreground);
+            draw_text("F7 / LB+View: menu and test scenario", x, layout.row(3U), text_scale * 0.85F, foreground);
         }
     }
 

@@ -1,5 +1,5 @@
 name = "Gun Fu"
-version = "1.0.4-pengvin.1"
+version = "1.0.4-pengvin.2"
 author = "gunfumastered"
 description = "Unofficial native PengVIn port of Gun Fu 1.0.4 Standalone, using recovered animation resources and VISE pose services. Original ASI is not executed."
 library = "libgunfu.so"
