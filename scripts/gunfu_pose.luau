@@ -49,6 +49,10 @@ local latest_generation: { [string]: number } = {
     player = -1,
     target = -1,
 }
+local last_accepted_log: { [string]: number } = {
+    player = -1,
+    target = -1,
+}
 local invalid_before = -1
 local unloading = false
 
@@ -267,6 +271,15 @@ local function handle_pose(actor: string, payload: any)
         report_error(actor .. " set_many raised " .. short_error(result))
     elseif result ~= true then
         report_error(actor .. " set_many failed " .. short_error(message or result))
+    elseif last_accepted_log[actor] ~= generation then
+        -- set_many succeeds only after every row resolves and VISE accepts the
+        -- batch, so this is an accepted count rather than merely a sent count.
+        last_accepted_log[actor] = generation
+        pcall(
+            vise.log,
+            "gunfu_pose: " .. actor .. " accepted " .. tostring(#packet.rows) ..
+                " rows for generation " .. tostring(generation)
+        )
     end
 end
 

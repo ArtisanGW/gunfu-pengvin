@@ -1,13 +1,14 @@
 # Gun Fu — native PengVIn port
 
-Unofficial Linux x86-64 port of **Gun Fu 1.0.4 Standalone** by gunfumastered / Continental Mods. This is a native PengVIn `.so` plus two VISE Luau workers; it is not a loader for the Windows ASI.
+Unofficial Linux x86-64 Rust port of **Gun Fu 1.0.4 Standalone** by gunfumastered / Continental Mods. This is a native PengVIn `.so` plus two VISE Luau workers; it is not a loader for the Windows ASI.
 
-> **Status:** offline builds and tests pass. Actual in-game animation, VISE script discovery, dummy behavior, cleanup, and active Steam Input input still require runtime verification. The manifest defaults to **disabled**. See [docs/VALIDATION.md](docs/VALIDATION.md).
+> **Status:** the Rust rewrite builds and passes its offline tests. It initially preserves the previous sampled-pose behavior, whose visual defects are already known; a separate pose-fix phase and fresh in-game visual approval are still required. VISE script discovery, dummy behavior, cleanup, and active Steam Input also require runtime verification. The manifest defaults to **disabled**. See [docs/VALIDATION.md](docs/VALIDATION.md).
 
 The original `GunFu.asi` was analyzed statically and was **never executed or modified**. It is not included in this repository.
 
 ## Requirements
 
+- Rust **1.100** or newer with Cargo. The PengVIn SDK is vendored, so builds do not need network access, Clang, Homebrew, or a moving PengVIn source checkout.
 - PengVIn with mod ABI **1.2** or a compatible later 1.x host.
 - GTA VI Xbox Series build **1.0.2.1**, title timestamp **1794606036** (`0x6af783d4`). Other builds are refused.
 - **VISE** installed and enabled. `mod.toml` declares `requires = ["vise"]`.
@@ -18,18 +19,20 @@ The original `GunFu.asi` was analyzed statically and was **never executed or mod
 
 Close the game and back up your saves before installing or replacing mod files.
 
-The supplied Makefile expects the PengVIn header under `~/.local/share/PengVIn/current/source` and Clang/libc++ under Homebrew. Override `CXX`, `PENGVIN_INCLUDE`, or the flag variables if your toolchain differs.
+Build the Rust `cdylib` offline from the repository root:
 
 ```bash
-make -j2 all
+cargo build --workspace --release --offline
 ```
+
+The resulting module is `target/release/libgunfu.so`. `make all` is an equivalent convenience wrapper.
 
 Create this package layout (the directory name is the mod ID):
 
 ```text
 ~/.local/share/PengVIn/mods/gunfu-pengvin/
 ├── mod.toml
-├── libgunfu.so                 # copied from build/libgunfu.so
+├── libgunfu.so                 # copied from target/release/libgunfu.so
 ├── README.md
 ├── PROVENANCE.md
 ├── THIRD-PARTY-NOTICES.txt
@@ -48,7 +51,7 @@ For example, from the repository root:
 ```bash
 mod_dir="$HOME/.local/share/PengVIn/mods/gunfu-pengvin"
 install -d "$mod_dir"
-cp build/libgunfu.so mod.toml README.md PROVENANCE.md \
+cp target/release/libgunfu.so mod.toml README.md PROVENANCE.md \
   THIRD-PARTY-NOTICES.txt LICENSE-llvm.txt UPSTREAM-README.txt "$mod_dir/"
 cp -a resources scripts "$mod_dir/"
 ```
@@ -64,11 +67,14 @@ The native menu contains:
 1. Enabled
 2. Controller (polls all four pad slots)
 3. Slow-motion shot window
-4. Preferred clip
-5. **Spawn test dummy: facing you**
-6. **Spawn test dummy: facing away**
-7. **Delete test dummy**
-8. Close
+4. HUD overlay
+5. Preferred clip
+6. **Spawn test dummy: facing you**
+7. **Spawn test dummy: facing away**
+8. **Delete test dummy**
+9. Close
+
+Set **HUD overlay** to `no` to hide the status HUD without disabling Gun Fu. The menu still opens with **F7 / LB + View**, so the same row can restore it. The setting is also available as **PengVIn → Mods → Gun Fu → HUD overlay** and persists with the other mod configuration.
 
 The worker creates a tagged, stationary practice ped 1.8 metres in front of you, with ground probing and 2,000 health. It is damageable, not invincible. Native target scoring strongly prefers this tagged ped without requiring a reverse event.
 
@@ -134,37 +140,37 @@ Back paddles and touch-sensitive grips work **only where your Steam Input layout
 
 - Playback uses the recovered 101-bone local rotation samples, quaternion nlerp, 30 fps tracks, smoothstep shot blends, and native root motion. This is **not proof of exact upstream procedural control-rig/IK, placement physics, or root-motion fidelity**.
 - Script time scale is saved relative to the current baseline and restored cooperatively. If another writer changes it, Gun Fu relinquishes control rather than overwriting the newer value. This still needs in-game verification.
+- Normal PengVIn shutdown runs after the title thread exits. If a shutdown callback is off the script thread, the Rust port skips native time-scale/actor/ammo restoration with an explicit warning rather than making invalid native calls; it still emits pose-clear/dummy-delete events and resets its own state. Normal in-tick cleanup is unchanged.
 - General actor-state restoration is incomplete. Cleanup currently forces player freeze/invincibility off; target ragdoll on; target event blocking/keep-task off; and does not release mission ownership. Existing states for which no verified getter is used can therefore be lost, and another actor mod can conflict. Target health restoration is approximate rather than an exact snapshot.
 - Use a backup and the practice dummy while evaluating the port. Do not assume it is safe to combine with other mods that manipulate the same peds or global state.
 
 ## Tests
 
 ```bash
-# C++, resource/parser, pose-model, and official-Luau checks.
-make -j2 all test
+# Rust unit/mock tests, Python resource/pose-model tests, and official Luau checks.
+make test
 
-# Optional: also verify the original ASI hash and repeat read-only extraction.
+# The same suites directly, without the Makefile wrapper.
+cargo test --workspace --all-targets --offline
+GUNFU_SOURCE_ASI='' PYTHONDONTWRITEBYTECODE=1 \
+  python3 -B -m unittest discover -s tests -v
+python3 -B tests/run_luau_tests.py \
+  --cli-dir "$HOME/.local/share/gunfu-pengvin/tools/luau-0.751"
+
+# Optional: verify the original ASI hash and repeat read-only extraction.
 # The ASI is parsed as data only; it is never loaded or executed.
-make -j2 all test GUNFU_SOURCE_ASI=/path/to/original/GunFu.asi
+make test GUNFU_SOURCE_ASI=/path/to/original/GunFu.asi
 
-# Official Luau checks alone.
-make test-luau
-
-# AddressSanitizer + UndefinedBehaviorSanitizer.
-make -j2 BUILD_DIR=build-sanitize \
-  EXTRA_CXXFLAGS='-O1 -fsanitize=address,undefined -fno-omit-frame-pointer' \
-  EXTRA_LDFLAGS='-fsanitize=address,undefined' test
-
-# ELF export/dependency inspection.
+# Release build and ELF export/dependency inspection.
 make inspect
 ```
 
 Without `GUNFU_SOURCE_ASI`, the three original-ASI extraction tests are skipped. The official Luau runner looks in `~/.local/share/gunfu-pengvin/tools/luau-0.751`; set `LUAU_CLI_DIR` or `GUNFU_LUAU_CLI` to another directory containing `luau`, `luau-compile`, and `luau-analyze`.
 
-The Luau analyzer declares the unavailable VISE host as `any`; that is not full VISE API type validation. The Python pose tests are model/source-contract tests, not a substitute for in-game VISE playback. The six official-VM dummy scenarios use a mocked host and real production worker source.
+The Luau analyzer declares the unavailable VISE host as `any`; that is not full VISE API type validation. The Python pose tests are model/source-contract tests, not a substitute for in-game VISE playback. The official-VM dummy scenarios use a mocked host and real production worker source.
 
 ## Provenance and notices
 
-See [PROVENANCE.md](PROVENANCE.md), [docs/RESOURCE-FORMAT.md](docs/RESOURCE-FORMAT.md), [UPSTREAM-README.txt](UPSTREAM-README.txt), and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The upstream mod repository had no mod `LICENSE`; this repository does not invent one or grant rights to the upstream code/resources. Statically linked LLVM runtime notices are in [LICENSE-llvm.txt](LICENSE-llvm.txt).
+See [PROVENANCE.md](PROVENANCE.md), [docs/RESOURCE-FORMAT.md](docs/RESOURCE-FORMAT.md), [UPSTREAM-README.txt](UPSTREAM-README.txt), and [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). The upstream mod repository had no mod `LICENSE`; this repository does not invent one or grant rights to the upstream code/resources. The current Rust module does not statically link LLVM; legacy prototype notices remain in [LICENSE-llvm.txt](LICENSE-llvm.txt), and the vendored PengVIn SDK's MIT notice is preserved in `vendor/pengvin-mod/LICENSE`.
 
 Unofficial fan mod. Not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Continental Mods, PengVIn, VISE, Valve, or their respective owners.

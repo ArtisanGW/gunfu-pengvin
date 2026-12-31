@@ -1,5 +1,6 @@
-# Native and sanitizer build products
+# Rust and legacy native build products
 /build*/
+/target/
 *.o
 *.d
 *.so

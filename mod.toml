@@ -1,7 +1,7 @@
 name = "Gun Fu"
-version = "1.0.4-pengvin.2"
+version = "1.0.4-pengvin.4"
 author = "gunfumastered"
-description = "Unofficial native PengVIn port of Gun Fu 1.0.4 Standalone, using recovered animation resources and VISE pose services. Original ASI is not executed."
+description = "Unofficial Rust PengVIn port of Gun Fu 1.0.4 Standalone, using recovered animation resources and VISE pose services. Original ASI is not executed."
 library = "libgunfu.so"
 abi = "1.2"
 requires = ["vise"]

@@ -403,6 +403,8 @@ class WorkerSourceContractTests(unittest.TestCase):
             'pcall(vise.events.on, "gunfu.pose.target"',
             'pcall(vise.events.on, "gunfu.pose.clear"',
             "vise.anim.pose.set_many",
+            "last_accepted_log",
+            '" accepted "',
             "pcall(vise.anim.pose.clear_all)",
             "vise.on_unload(function()",
             "packet.handle,",

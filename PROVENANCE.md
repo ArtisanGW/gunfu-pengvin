@@ -22,8 +22,9 @@ The two resource files are included because the native port needs them at runtim
 - The ASI was inspected only as data. It was never loaded, executed, or modified.
 - Static decompilation and disassembly were used to recover behavior, native hashes, resource layouts, and relevant title ABI details.
 - `tools/extract_resources.py` performs bounds-checked, read-only PE resource extraction. `tools/gunfu_resources.py` parses the packed GFU5/GFH1 data without loading a PE image.
-- The native C++ runtime, packet codecs, Luau pose/dummy workers, and tests form an AI-assisted reconstruction prepared for the repository owner. No upstream endorsement is implied.
-- PengVIn cannot load a renamed Windows `.asi`; this port therefore uses a native Linux x86-64 shared object and VISE services rather than copying or renaming the original binary.
+- The native Rust runtime, packet codecs, Luau pose/dummy workers, and tests form an AI-assisted reconstruction prepared for the repository owner. An earlier C++ prototype served as the behavior reference for the mechanical Rust rewrite. No upstream endorsement is implied.
+- PengVIn cannot load a renamed Windows `.asi`; this port therefore uses a native Linux x86-64 Rust `cdylib` and VISE services rather than copying or renaming the original binary.
+- The `pengvin-mod` 0.3.3 SDK is vendored under `vendor/pengvin-mod` for offline reproducible builds. Its MIT license is preserved there and in `THIRD-PARTY-NOTICES.txt`; PengVIn itself remains under its own GPL-3.0-or-later terms.
 
 See [docs/RESOURCE-FORMAT.md](docs/RESOURCE-FORMAT.md) for the binary layouts and remaining uncertainties, and [README.md](README.md) for playback and cleanup fidelity limits.
 
@@ -32,6 +33,6 @@ See [docs/RESOURCE-FORMAT.md](docs/RESOURCE-FORMAT.md) for the binary layouts an
 The upstream repository provided third-party notices but **no mod `LICENSE`** during this analysis. No new license is asserted for the upstream Gun Fu code, animation resources, or other upstream material, and publication of this repository must not be interpreted as a grant of those rights. Review redistribution permission before distributing the recovered resources further.
 
 - Upstream notices are preserved in [THIRD-PARTY-NOTICES.txt](THIRD-PARTY-NOTICES.txt). They include Kerosene/ViceHook/NativeDB notices from the upstream package even though this port uses the Standalone baseline and does not load Kerosene.
-- The build statically links LLVM libc++, libc++abi, and libunwind to avoid a build-host dependency in PengVIn’s container. Their upstream license and exceptions are preserved in [LICENSE-llvm.txt](LICENSE-llvm.txt).
+- The legacy C++ prototype statically linked LLVM libc++, libc++abi, and libunwind. The current Rust module does not; their historical notices and exceptions remain in [LICENSE-llvm.txt](LICENSE-llvm.txt).
 - PengVIn and VISE are separate projects with their own terms; this repository does not relicense them.
 - No license file is invented for the port as a whole. Applicable rights remain with their respective owners.
