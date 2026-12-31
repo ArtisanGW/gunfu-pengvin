@@ -17,8 +17,12 @@ mock_next_request = 100
 mock_last_request = 0
 mock_spawn_calls = {}
 mock_decor = {}
+mock_serial_decor = {}
 mock_registered = false
+mock_registered_hashes = {}
 mock_tag_ok = true
+mock_serial_tag_ok = true
+mock_decor_get_fail = false
 mock_config_fail = nil
 mock_health = {}
 mock_max_health = {}
@@ -26,6 +30,7 @@ mock_frozen = {}
 mock_visible = {}
 mock_alpha = {}
 mock_decor_hash = 0x476cc6af
+mock_serial_decor_hash = 0x476cc6b0
 
 local void_natives = {
     ["ENTITY::SET_ENTITY_AS_MISSION_ENTITY"] = true,
@@ -77,19 +82,37 @@ local function mock_native(name, signature, ...)
         -- worker's existence check instead of assuming deletion succeeded.
         if not mock_delete_fail then
             mock_entities[handle] = nil
+            mock_decor[handle] = nil
+            mock_serial_decor[handle] = nil
         end
         return true
     end
     if name == "DECORATOR::DECOR_REGISTER" then
-        mock_registered = args[1] == mock_decor_hash and args[2] == 3
+        mock_registered = (args[1] == mock_decor_hash or args[1] == mock_serial_decor_hash) and args[2] == 3
+        mock_registered_hashes[args[1]] = args[2]
         return true
     end
     if name == "DECORATOR::DECOR_SET_INT" then
-        if not mock_tag_ok then
-            return false
+        if args[2] == mock_serial_decor_hash then
+            if not mock_serial_tag_ok then
+                return false
+            end
+            mock_serial_decor[args[1]] = args[3]
+        else
+            if not mock_tag_ok then
+                return false
+            end
+            mock_decor[args[1]] = args[3]
         end
-        mock_decor[args[1]] = args[3]
         return true
+    end
+    if name == "DECORATOR::DECOR_GET_INT" then
+        assert(signature == "h,u32->u32", "unexpected DECOR_GET_INT signature: " .. signature)
+        if mock_decor_get_fail then
+            error("mock decor query failure")
+        end
+        local values = if args[2] == mock_serial_decor_hash then mock_serial_decor else mock_decor
+        return values[args[1]] or 0
     end
     if name == "ENTITY::SET_ENTITY_MAX_HEALTH" then
         mock_max_health[args[1]] = args[2]
@@ -125,8 +148,11 @@ end
 
 vise = {
     joaat = function(text)
-        assert(text == "gunfu_test_dummy")
-        return mock_decor_hash
+        if text == "gunfu_test_dummy" then
+            return mock_decor_hash
+        end
+        assert(text == "gunfu_test_dummy_serial", "unexpected decor name: " .. text)
+        return mock_serial_decor_hash
     end,
     perf = {
         now_ms = function()
@@ -191,6 +217,12 @@ function mock_packet(id)
     local packet = "D1" .. string.format("%08x", id) .. "0123456789abcdef"
         .. "00000000" .. "00000000" .. "00000000" .. "00000000"
     mock_assert(#packet == 58, "bad test packet size")
+    return packet
+end
+
+function mock_delete_packet(id)
+    local packet = "D2" .. string.format("%08x", id)
+    mock_assert(#packet == 10, "bad scoped delete packet size")
     return packet
 end
 

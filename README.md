@@ -1,10 +1,10 @@
-# Gun Fu — native PengVIn port
+# Gun Fu — standalone PengVIn implementation
 
-Unofficial Linux x86-64 Rust port of **Gun Fu 1.0.4 Standalone** by gunfumastered / Continental Mods. This is a native PengVIn `.so` plus two VISE Luau workers; it is not a loader for the Windows ASI.
+Author: **ArtisanGW**. This standalone Linux x86-64 Rust/PengVIn implementation is **based on [Gun Fu](https://github.com/gunfumastered/gun-fu) by gunfumastered / Continental Mods**. It provides a native PengVIn `.so`, recovered resources, and two VISE Luau workers; it does not load or require the original Windows ASI.
 
 > **Status:** the Rust rewrite builds and passes its offline tests. It initially preserves the previous sampled-pose behavior, whose visual defects are already known; a separate pose-fix phase and fresh in-game visual approval are still required. VISE script discovery, dummy behavior, cleanup, and active Steam Input also require runtime verification. The manifest defaults to **disabled**. See [docs/VALIDATION.md](docs/VALIDATION.md).
 
-The original `GunFu.asi` was analyzed statically and was **never executed or modified**. It is not included in this repository.
+The current implementation version is **0.1.0**. Versioning follows Semantic Versioning: patch releases for fixes, minor releases for new backward-compatible features, and major releases for breaking changes. **1.0.0** is reserved for the first release with fresh runtime and visual approval; upstream Gun Fu **1.0.4** is only the behavioral/resource baseline. The original `GunFu.asi` is not included or required.
 
 ## Requirements
 
@@ -12,12 +12,12 @@ The original `GunFu.asi` was analyzed statically and was **never executed or mod
 - PengVIn with mod ABI **1.2** or a compatible later 1.x host.
 - GTA VI Xbox Series build **1.0.2.1**, title timestamp **1794606036** (`0x6af783d4`). Other builds are refused.
 - **VISE** installed and enabled. `mod.toml` declares `requires = ["vise"]`.
-- The **Standalone** edition as the upstream baseline. Do not install the Standalone and Kerosene editions together.
-- Steam Input for controller play. The port polls PengVIn's virtual pad state; it does not use raw HID.
+- No original Gun Fu installation is required; the recovered resources are included. Do not install the original Standalone and Kerosene editions together.
+- Steam Input for controller play. The implementation polls PengVIn's virtual pad state; it does not use raw HID.
 
 ## Build and install in the PengVIn launcher
 
-Close the game and back up your saves before installing or replacing mod files.
+Back up your saves and the existing package before installing or replacing mod files. Close the game first unless you have verified PengVIn’s exact supported hot-swap procedure for the live installation.
 
 Build the Rust `cdylib` offline from the repository root:
 
@@ -58,7 +58,7 @@ cp -a resources scripts "$mod_dir/"
 
 Open **PengVIn → Mods → Gun Fu** and use its enable/disable switch. VISE must also be enabled. The initial `enabled = false` manifest and the launcher’s `.pengvin/state.toml` override keep a newly installed mod off until you opt in.
 
-**Close the game before removing or replacing the package or its scripts.** A tracked ped-creation request can finish asynchronously after a script removal; the worker has late-arrival cleanup logic, but safe file removal during a live game is not fully proven.
+**Close the game before removing the package or its scripts.** A tracked ped-creation request can finish asynchronously after a script removal; the worker has late-arrival cleanup logic, but safe file removal during a live game is not fully proven. Live replacement is allowed only through PengVIn’s verified supported hot-swap path with a backup.
 
 ## Test scenario: no ambient dummy needed
 

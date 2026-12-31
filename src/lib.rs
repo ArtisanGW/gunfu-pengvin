@@ -11,5 +11,6 @@ pub mod native;
 pub mod resources;
 pub mod time_scale;
 pub mod transport;
+mod validation;
 
 pengvin_mod::declare_mod!(gunfu::GunFuMod);

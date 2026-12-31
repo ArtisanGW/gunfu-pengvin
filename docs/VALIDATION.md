@@ -1,8 +1,8 @@
 # Validation record
 
-## Current scope: Rust rewrite checkpoint
+## Current scope: 0.1.0 pre-validation checkpoint
 
-This record applies to the **behavior-preserving Rust rewrite**, not to a completed pose fix. The rewrite intentionally retains the previous sampled-pose submission and root-motion logic. Those poses were visually rejected during the C++ prototype's runtime testing; offline parity does not make them correct. A separate packed-bone/pose investigation and fresh in-game visual approval are still required.
+The implementation version is **0.1.0**; **1.0.0** is reserved for the first runtime/visually approved release. The sequential runner is undergoing safety hardening and is not approved for installation. This record applies to the **behavior-preserving Rust rewrite**, not to a completed pose fix. The rewrite intentionally retains the previous sampled-pose submission and root-motion logic. Those poses were visually rejected during the C++ prototype's runtime testing; offline parity does not make them correct. A separate packed-bone/pose investigation and fresh in-game visual approval are still required.
 
 The previously installed `1.0.4-pengvin.3` C++ package has not been replaced by this checkpoint. Earlier C++ runtime results are not presented as Rust runtime proof.
 
@@ -63,4 +63,4 @@ Checkpoint evidence is saved at:
 7. Actual Steam Input virtual-controller input, including user-mapped paddle/grip actions.
 8. Fresh recordings and explicit visual approval for placement, bone identities, quaternion basis, and motion. Sampled quaternion/nlerp playback does not establish exact procedural control-rig/IK, physics, or root-motion equivalence.
 
-Use the two-facing practice scenario and checklist in [README.md](../README.md). Close the game before replacing or removing mod/script files, and keep a save backup.
+Use the two-facing practice scenario and checklist in [README.md](../README.md). Keep a save/package backup. Close the game before replacement/removal unless PengVIn’s exact supported hot-swap procedure has first been verified for the live installation.

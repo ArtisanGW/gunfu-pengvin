@@ -8,7 +8,9 @@ local TIMEOUT_MS = 10000
 local MAINTENANCE_MS = 250
 local ZERO_RAW_HANDLE = string.rep("\0", 16)
 local DECOR_HASH = vise.joaat("gunfu_test_dummy")
+local SERIAL_DECOR_HASH = vise.joaat("gunfu_test_dummy_serial")
 local DECOR_VALUE = 0x47554e31
+local MAX_SERIAL = 2147483647
 
 local pending = {}
 local dummy_handle: any = nil
@@ -88,7 +90,7 @@ if type(kept) == "table" then
     if valid_raw_handle(kept.dummy_handle) then
         dummy_handle = kept.dummy_handle
     end
-    if type(kept.dummy_id) == "number" and kept.dummy_id >= 0 and kept.dummy_id <= 4294967295 then
+    if type(kept.dummy_id) == "number" and kept.dummy_id >= 0 and kept.dummy_id <= MAX_SERIAL then
         dummy_id = kept.dummy_id
     end
     dummy_delete_pending = kept.dummy_delete_pending == true
@@ -120,6 +122,34 @@ end
 local function native_ok(name: string, signature: string, ...): boolean
     local ok = pcall(vise.native.call, name, signature, ...)
     return ok
+end
+
+local function decor_int(handle: any, hash: number): (boolean, number)
+    if not valid_raw_handle(handle) then
+        return false, 0
+    end
+    local ok, value = pcall(
+        vise.native.call,
+        "DECORATOR::DECOR_GET_INT",
+        "h,u32->u32",
+        handle,
+        hash
+    )
+    if not ok or type(value) ~= "number" then
+        return false, 0
+    end
+    return true, value
+end
+
+local function owns_current_dummy(): boolean
+    if not valid_raw_handle(dummy_handle) or dummy_id <= 0 or dummy_id > MAX_SERIAL then
+        return false
+    end
+    local base_ok, base = decor_int(dummy_handle, DECOR_HASH)
+    local serial_ok, serial = decor_int(dummy_handle, SERIAL_DECOR_HASH)
+    -- Never re-tag an unrecognized handle to make it eligible for deletion.
+    -- A reused handle or an unreadable decor is retained for explicit recovery.
+    return base_ok and serial_ok and base == DECOR_VALUE and serial == dummy_id
 end
 
 -- DELETE_PED and DELETE_ENTITY zero their supplied 16-byte buffer. Always
@@ -162,6 +192,18 @@ local function delete_current_dummy(): boolean
         dummy_delete_pending = false
         return true
     end
+    if not owns_current_dummy() then
+        -- Existence and a matching request ID are insufficient after handle
+        -- reuse. Keep both the handle and retry state; never delete an
+        -- identity the worker cannot still prove is its own practice dummy.
+        dummy_delete_pending = true
+        local now_ms = vise.perf.now_ms()
+        if now_ms - last_maintenance_error_ms >= 1000 then
+            last_maintenance_error_ms = now_ms
+            log_message("active dummy identity is unverified; retaining handle")
+        end
+        return false
+    end
     if not delete_ped(dummy_handle) then
         dummy_delete_pending = true
         return false
@@ -180,10 +222,15 @@ local function cancel_all_pending()
     end
 end
 
-local function tag_dummy(handle: any): boolean
+local function tag_dummy(handle: any, id: number): boolean
     -- DECOR_REGISTER type 3 is int. Registration is idempotent for our unique
-    -- name; SET_INT's boolean result is the actual fail-closed check.
+    -- names; SET_INT's boolean results are the actual fail-closed checks.  The
+    -- serial is read-only evidence for the native runner, not handle ownership.
+    if id <= 0 or id > MAX_SERIAL then
+        return false
+    end
     pcall(vise.native.call, "DECORATOR::DECOR_REGISTER", "u32,i32->", DECOR_HASH, 3)
+    pcall(vise.native.call, "DECORATOR::DECOR_REGISTER", "u32,i32->", SERIAL_DECOR_HASH, 3)
     local ok, tagged = pcall(
         vise.native.call,
         "DECORATOR::DECOR_SET_INT",
@@ -192,10 +239,21 @@ local function tag_dummy(handle: any): boolean
         DECOR_HASH,
         DECOR_VALUE
     )
-    return ok and tagged == true
+    if not ok or tagged ~= true then
+        return false
+    end
+    local serial_ok, serial_tagged = pcall(
+        vise.native.call,
+        "DECORATOR::DECOR_SET_INT",
+        "h,u32,i32->b",
+        handle,
+        SERIAL_DECOR_HASH,
+        id
+    )
+    return serial_ok and serial_tagged == true
 end
 
-local function configure_dummy(handle: any): boolean
+local function configure_dummy(handle: any, id: number): boolean
     -- GTA VI 1.0.2.1 tracked async peds can arrive hidden. Restore both the
     -- entity visibility flag and its alpha before exposing the practice target.
     if not native_ok("ENTITY::SET_ENTITY_VISIBLE", "h,b->", handle, true) then
@@ -243,7 +301,7 @@ local function configure_dummy(handle: any): boolean
     if not native_ok("ENTITY::FREEZE_ENTITY_POSITION", "h,b->", handle, true) then
         return false
     end
-    return tag_dummy(handle)
+    return tag_dummy(handle, id)
 end
 
 local function maintain_dummy(now_ms: number)
@@ -305,7 +363,7 @@ local function on_spawn(payload: any)
     end
 
     local id_ok, id = decode_hex(payload, 3, 8)
-    if not id_ok or id == 0 or not valid_hex(payload, 11, 16) then
+    if not id_ok or id <= 0 or id > MAX_SERIAL or not valid_hex(payload, 11, 16) then
         log_message("invalid spawn id or model hash")
         return
     end
@@ -354,11 +412,27 @@ local function on_spawn(payload: any)
 end
 
 local function on_delete(payload: any)
-    if unloading or payload ~= "D1" then
+    if unloading or type(payload) ~= "string" or #payload ~= 10 or string.sub(payload, 1, 2) ~= "D2" then
+        log_message("malformed or unscoped delete ignored")
         return
     end
-    cancel_all_pending()
-    delete_current_dummy()
+    local id_ok, id = decode_hex(payload, 3, 8)
+    if not id_ok or id <= 0 or id > MAX_SERIAL then
+        log_message("invalid delete serial ignored")
+        return
+    end
+
+    -- Scope both sides of cleanup to the request serial.  In particular, a
+    -- delayed delete for an old request must not remove a newer active dummy
+    -- or cancel an unrelated pending spawn.  Cancelled requests stay pinned so
+    -- the worker remains the sole owner of any late-arriving handle.
+    local item = pending[id]
+    if type(item) == "table" then
+        item.cancelled = true
+    end
+    if dummy_id == id then
+        delete_current_dummy()
+    end
 end
 
 local spawn_ok, spawn_err = pcall(vise.events.on, SPAWN_EVENT, on_spawn)
@@ -409,7 +483,7 @@ vise.on_tick(function()
                     item.cancelled = true
                     item.ready_handle = handle
                     finish_cancelled(id, item)
-                elseif not configure_dummy(handle) then
+                elseif not configure_dummy(handle, id) then
                     item.cancelled = true
                     item.ready_handle = handle
                     log_message("could not configure practice dummy " .. tostring(id))
@@ -450,8 +524,12 @@ vise.on_unload(function(reason: string)
     -- Best effort for explicit script-file removal while the game stays up.
     -- Unresolved requests are deliberately not released: releasing would drop
     -- the only handle route for a late ped. Close the game before removal.
-    if valid_raw_handle(dummy_handle) and not delete_ped(dummy_handle) then
-        log_message("removed with an undeleted practice dummy")
+    if valid_raw_handle(dummy_handle) then
+        if not owns_current_dummy() then
+            log_message("removed with an identity-unverified practice dummy; close the game")
+        elseif not delete_ped(dummy_handle) then
+            log_message("removed with an undeleted practice dummy")
+        end
     end
     for id, item in pairs(pending) do
         if type(item) ~= "table" then

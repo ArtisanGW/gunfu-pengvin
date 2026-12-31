@@ -1,5 +1,9 @@
 # Provenance and redistribution notes
 
+- Implementation author: **ArtisanGW**
+- Implementation version: **0.1.0** (pre-validation; **1.0.0** is reserved for the first approved release)
+- This is a standalone Rust/PengVIn implementation **based on [Gun Fu](https://github.com/gunfumastered/gun-fu)**. It does not load or require the original ASI.
+
 ## Upstream source
 
 - Project: **Gun Fu** by **gunfumastered / Continental Mods**
@@ -22,7 +26,7 @@ The two resource files are included because the native port needs them at runtim
 - The ASI was inspected only as data. It was never loaded, executed, or modified.
 - Static decompilation and disassembly were used to recover behavior, native hashes, resource layouts, and relevant title ABI details.
 - `tools/extract_resources.py` performs bounds-checked, read-only PE resource extraction. `tools/gunfu_resources.py` parses the packed GFU5/GFH1 data without loading a PE image.
-- The native Rust runtime, packet codecs, Luau pose/dummy workers, and tests form an AI-assisted reconstruction prepared for the repository owner. An earlier C++ prototype served as the behavior reference for the mechanical Rust rewrite. No upstream endorsement is implied.
+- The native Rust runtime, packet codecs, Luau pose/dummy workers, and tests form an AI-assisted standalone reconstruction authored for **ArtisanGW**. An earlier C++ prototype served as the behavior reference for the mechanical Rust rewrite. No upstream endorsement is implied.
 - PengVIn cannot load a renamed Windows `.asi`; this port therefore uses a native Linux x86-64 Rust `cdylib` and VISE services rather than copying or renaming the original binary.
 - The `pengvin-mod` 0.3.3 SDK is vendored under `vendor/pengvin-mod` for offline reproducible builds. Its MIT license is preserved there and in `THIRD-PARTY-NOTICES.txt`; PengVIn itself remains under its own GPL-3.0-or-later terms.
 

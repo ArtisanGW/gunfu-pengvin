@@ -14,6 +14,7 @@ const MAX_POSE_ROWS: usize = 101;
 const MAX_PACKET_SIZE: usize = 4096;
 const CLEAR_PACKET_SIZE: usize = 10;
 const DUMMY_SPAWN_PACKET_SIZE: usize = 58;
+const DUMMY_DELETE_PACKET_SIZE: usize = 10;
 const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
 
 /// An error produced while encoding or decoding a wire packet.
@@ -74,6 +75,13 @@ pub struct DummySpawnPacket {
     pub model: u64,
     pub position: Vec3,
     pub heading: f32,
+}
+
+/// A serial-scoped dummy deletion request.  Serial zero is deliberately
+/// invalid: there is no broadcast/delete-all form in the validation protocol.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DummyDeletePacket {
+    pub id: u32,
 }
 
 fn append_hex(output: &mut String, value: u64, digits: usize) {
@@ -308,6 +316,34 @@ pub fn decode_dummy_spawn_packet<T: AsRef<[u8]>>(text: T) -> CodecResult<DummySp
         return Err(malformed("invalid dummy spawn packet field"));
     }
     Ok(decoded)
+}
+
+/// Encode a deletion for exactly one worker request serial as `D2` plus eight
+/// lowercase hexadecimal digits.  A stale request therefore cannot delete a
+/// newer dummy or cancel an unrelated pending spawn.
+pub fn encode_dummy_delete_packet(packet: &DummyDeletePacket) -> CodecResult<String> {
+    if packet.id == 0 {
+        return Err(malformed("dummy delete serial must be nonzero"));
+    }
+    let mut output = String::with_capacity(DUMMY_DELETE_PACKET_SIZE);
+    output.push_str("D2");
+    append_hex(&mut output, packet.id as u64, 8);
+    Ok(output)
+}
+
+pub fn decode_dummy_delete_packet<T: AsRef<[u8]>>(text: T) -> CodecResult<DummyDeletePacket> {
+    let text = text.as_ref();
+    if text.len() != DUMMY_DELETE_PACKET_SIZE || text[0] != b'D' || text[1] != b'2' {
+        return Err(malformed(
+            "dummy delete packet must be exactly 10 bytes with D2 magic",
+        ));
+    }
+    let id = read_hex(text, 2, 8)
+        .ok_or_else(|| malformed("malformed lowercase hex in dummy delete packet"))?;
+    if id == 0 || id > u64::from(u32::MAX) {
+        return Err(malformed("invalid dummy delete serial"));
+    }
+    Ok(DummyDeletePacket { id: id as u32 })
 }
 
 #[cfg(test)]
@@ -657,6 +693,34 @@ mod tests {
     }
 
     #[test]
+    fn dummy_delete_packets_are_serial_scoped_and_validated() {
+        let packet = DummyDeletePacket { id: 0x1234abcd };
+        let encoded = encode_dummy_delete_packet(&packet).unwrap();
+        assert_eq!(encoded, "D21234abcd");
+        assert_eq!(decode_dummy_delete_packet(&encoded).unwrap(), packet);
+        assert_ne!(
+            decode_dummy_delete_packet("D200000001").unwrap().id,
+            decode_dummy_delete_packet("D200000002").unwrap().id,
+            "one serial must not alias another"
+        );
+        for text in [
+            "",
+            "D1",
+            "D1234abcd",
+            "D21234abc",
+            "D21234abcd0",
+            "D21234abA",
+            "D200000000",
+        ] {
+            assert!(
+                decode_dummy_delete_packet(text).is_err(),
+                "accepted {text:?}"
+            );
+        }
+        assert!(encode_dummy_delete_packet(&DummyDeletePacket { id: 0 }).is_err());
+    }
+
+    #[test]
     fn decoders_handle_arbitrary_bytes_and_all_short_prefixes() {
         let valid = encode_pose_packet(&exact_packet()).unwrap();
         for length in 0..valid.len() {
@@ -666,6 +730,7 @@ mod tests {
         non_utf8[10] = 0xff;
         assert!(decode_pose_packet(non_utf8).is_err());
         assert!(decode_dummy_spawn_packet([0xff_u8; 58]).is_err());
+        assert!(decode_dummy_delete_packet([0xff_u8; 10]).is_err());
         assert!(decode_clear_packet([0xff_u8; 10]).is_err());
     }
 }

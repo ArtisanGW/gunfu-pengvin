@@ -34,6 +34,11 @@ SCENARIOS = (
     ("timeout", ("timeout_driver.luau",), ("timeout + late-arrival deletion: OK",)),
     ("retry", ("retry_driver.luau",), ("deletion failure + retry: OK",)),
     (
+        "scope",
+        ("scope_driver.luau",),
+        ("serial-scoped stale/delete/late-arrival/reuse ownership: OK",),
+    ),
+    (
         "config_failure",
         ("config_failure_driver.luau",),
         ("configuration failure cleanup: OK",),

@@ -5,7 +5,7 @@ mock_tick()
 mock_assert(mock_entities[handle] == true, "setup failed")
 
 mock_delete_fail = true
-mock_fire("gunfu.dummy.delete", "D1")
+mock_fire("gunfu.dummy.delete", mock_delete_packet(3))
 mock_assert(mock_entities[handle] == true, "mock should keep the entity present")
 mock_assert(mock_delete_attempts == 2, "delete did not try PED and ENTITY paths")
 

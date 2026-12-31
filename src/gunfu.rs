@@ -8,8 +8,8 @@
 //! original Windows ASI is never loaded or executed.
 
 use crate::codec::{
-    CodecError, DummySpawnPacket, PosePacket, PoseRow, encode_clear_packet,
-    encode_dummy_spawn_packet, encode_pose_packet,
+    CodecError, DummyDeletePacket, DummySpawnPacket, PosePacket, PoseRow, encode_clear_packet,
+    encode_dummy_delete_packet, encode_dummy_spawn_packet, encode_pose_packet,
 };
 use crate::hud::{make_hud_layout, should_draw_hud};
 use crate::motion::{
@@ -23,13 +23,23 @@ use crate::resources::{
 };
 use crate::time_scale::{TimeScaleOwner, TimeScaleResult};
 use crate::transport::{json_quote, make_vise_event_envelope};
+use crate::validation::{
+    CancellationSource, ChordRouter, ChordSample, DummyIdentity, LethalAction, MENU_CLOSE_INDEX,
+    MENU_ITEM_COUNT, MENU_VALIDATION_INDEX, ShotContext, ShotGate, ShotGuard, ShotObservation,
+    StartOutcome, TimeScaleSnapshot, VALIDATION_KEY, VALIDATION_PAD_MASK, ValidationDriver,
+    ValidationInput, ValidationLogLevel, ValidationRunner, ValidationSnapshot, ValidationStart,
+    ValidationState, actor_loss_detected, catch_runner_unwind, evaluate_shot_gate,
+    lethal_stage_action, outer_cancellation_source, wrap_menu_index,
+};
+use pengvin_mod::actions::{KeyChord, PadChord};
 use pengvin_mod::config::ConfigId;
 use pengvin_mod::events::{EVENT_DEFERRED, EVENT_EXCLUDE_SELF};
 use pengvin_mod::input::{
-    BLOCK_ALL_PAD, BLOCK_KEYBOARD, BLOCK_MOUSE, BLOCK_PAD_NAV, MOUSE_LEFT, PAD_A, PAD_B,
-    PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP, PAD_LEFT_SHOULDER, PAD_LEFT_THUMB,
-    PAD_MENU, PAD_RIGHT_THUMB, PAD_VIEW, VK_BACK, VK_DOWN, VK_ESCAPE, VK_G, VK_LEFT, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_T, VK_UP,
+    BLOCK_ALL_PAD, BLOCK_KEYBOARD, BLOCK_MOUSE, BLOCK_PAD_NAV, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    MOUSE_LEFT, PAD_A, PAD_B, PAD_DPAD_DOWN, PAD_DPAD_LEFT, PAD_DPAD_RIGHT, PAD_DPAD_UP,
+    PAD_LEFT_SHOULDER, PAD_LEFT_THUMB, PAD_MENU, PAD_RIGHT_THUMB, PAD_VIEW, VK_BACK, VK_CONTROL,
+    VK_DOWN, VK_ESCAPE, VK_G, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_MENU, VK_RCONTROL,
+    VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_SHIFT, VK_SPACE, VK_T, VK_UP,
 };
 use pengvin_mod::{Host, LogLevel, NativeMod, Utf8};
 use std::any::Any;
@@ -159,8 +169,12 @@ fn test_decor_name() -> u32 {
     joaat(b"gunfu_test_dummy")
 }
 
+fn test_dummy_serial_name() -> u32 {
+    joaat(b"gunfu_test_dummy_serial")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Mode {
+pub(crate) enum Mode {
     #[default]
     Idle,
     Execution,
@@ -185,6 +199,82 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
+pub(crate) fn ground_for_transition(current: Mode, next: Mode, ground: bool) -> bool {
+    match next {
+        Mode::Down | Mode::Up | Mode::ExecuteG => true,
+        Mode::ExecuteS => false,
+        Mode::Hold => match current {
+            Mode::Down => true,
+            Mode::Up | Mode::Throw => false,
+            _ => ground,
+        },
+        _ => ground,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HoldInputAction {
+    None,
+    StandingFinish,
+    GroundFinish,
+    Down,
+    Up,
+}
+
+pub(crate) const fn hold_input_action(ground: bool, finish: bool, toggle: bool) -> HoldInputAction {
+    if finish {
+        if ground {
+            HoldInputAction::GroundFinish
+        } else {
+            HoldInputAction::StandingFinish
+        }
+    } else if toggle {
+        if ground {
+            HoldInputAction::Up
+        } else {
+            HoldInputAction::Down
+        }
+    } else {
+        HoldInputAction::None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SequenceTickGate {
+    TogglePauseAndReturn,
+    PausedReturn,
+    RunInputAndUpdate,
+}
+
+pub(crate) const fn menu_tick_consumed(menu_open: bool, menu_was_open: bool) -> bool {
+    menu_open || menu_was_open
+}
+
+pub(crate) const fn sequence_tick_gate(paused: bool, pause_edge: bool) -> SequenceTickGate {
+    if pause_edge {
+        SequenceTickGate::TogglePauseAndReturn
+    } else if paused {
+        SequenceTickGate::PausedReturn
+    } else {
+        SequenceTickGate::RunInputAndUpdate
+    }
+}
+
+const fn cleanup_context_retained(validation_active: bool, cleanup_failed: bool) -> bool {
+    validation_active && cleanup_failed
+}
+
+const fn validation_time_scale_retry_blocked(
+    validation_active: bool,
+    result: Option<TimeScaleResult>,
+) -> bool {
+    validation_active
+        && matches!(
+            result,
+            Some(TimeScaleResult::Invalid | TimeScaleResult::WriteFailed)
+        )
+}
+
 fn time_scale_result_name(result: TimeScaleResult) -> &'static str {
     match result {
         TimeScaleResult::Inactive => "inactive",
@@ -200,6 +290,8 @@ fn time_scale_result_name(result: TimeScaleResult) -> &'static str {
 struct InputState {
     menu: bool,
     pause: bool,
+    consume_validation_keyboard: bool,
+    consume_validation_pad: bool,
     execute: bool,
     throw_pressed: bool,
     fire: bool,
@@ -210,6 +302,21 @@ struct InputState {
     down: bool,
     left: bool,
     right: bool,
+}
+
+impl From<ValidationInput> for InputState {
+    fn from(input: ValidationInput) -> Self {
+        Self {
+            pause: input.pause,
+            execute: input.execute,
+            throw_pressed: input.throw_pressed,
+            fire: input.fire,
+            release: input.release,
+            accept: input.accept,
+            down: input.down,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Default)]
@@ -299,9 +406,15 @@ struct Runtime {
     lethal_pending: bool,
     lethal_stage: i32,
     lethal_timer: f32,
+    shot_context: Option<ShotContext>,
     ammo_debt_active: bool,
     ammo_debt_frames: i32,
     ammo_before_shot: i32,
+    last_time_scale_result: Option<TimeScaleResult>,
+    cleanup_error: Option<String>,
+    cleanup_retry_blocked: Option<String>,
+    validation: ValidationRunner,
+    validation_chords: ChordRouter,
 }
 
 impl Runtime {
@@ -341,6 +454,8 @@ struct Shared {
     spawn_requested: AtomicBool,
     spawn_back_requested: AtomicBool,
     delete_requested: AtomicBool,
+    validation_requested: AtomicBool,
+    validation_action_id: AtomicU32,
 }
 
 impl Shared {
@@ -368,6 +483,8 @@ impl Shared {
             spawn_requested: AtomicBool::new(false),
             spawn_back_requested: AtomicBool::new(false),
             delete_requested: AtomicBool::new(false),
+            validation_requested: AtomicBool::new(false),
+            validation_action_id: AtomicU32::new(0),
         }
     }
 
@@ -493,6 +610,17 @@ impl Shared {
     fn on_script_thread(&self) -> bool {
         (self.host.raw().natives.on_script_thread as usize) != 0
             && self.host.natives().on_script_thread()
+    }
+
+    fn validation_bindings(&self) -> (KeyChord, PadChord) {
+        let id = self.validation_action_id.load(Ordering::Acquire);
+        if id == 0 || (self.host.raw().actions_ext.get_binding as usize) == 0 {
+            return (KeyChord::UNBOUND, PadChord::UNBOUND);
+        }
+        self.host
+            .actions_ext()
+            .get_binding(id)
+            .unwrap_or((KeyChord::UNBOUND, PadChord::UNBOUND))
     }
 }
 
@@ -702,7 +830,25 @@ impl Runtime {
         let mut edge = [false; 256];
         let mut sampled = [false; 256];
         let keys = [
-            VK_G, VK_T, VK_SPACE, VK_ESCAPE, VK_RETURN, VK_BACK, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+            VK_G,
+            VK_T,
+            VK_SPACE,
+            VK_ESCAPE,
+            VK_RETURN,
+            VK_BACK,
+            VK_LEFT,
+            VK_UP,
+            VK_RIGHT,
+            VK_DOWN,
+            VK_SHIFT,
+            VK_LSHIFT,
+            VK_RSHIFT,
+            VK_CONTROL,
+            VK_LCONTROL,
+            VK_RCONTROL,
+            VK_MENU,
+            VK_LMENU,
+            VK_RMENU,
         ];
         for key in keys {
             let index = key as usize;
@@ -734,28 +880,64 @@ impl Runtime {
                 }
             }
         }
+        let mut modifiers = 0_u8;
+        if down[VK_SHIFT as usize] || down[VK_LSHIFT as usize] || down[VK_RSHIFT as usize] {
+            modifiers |= MOD_SHIFT;
+        }
+        if down[VK_CONTROL as usize] || down[VK_LCONTROL as usize] || down[VK_RCONTROL as usize] {
+            modifiers |= MOD_CTRL;
+        }
+        if down[VK_MENU as usize] || down[VK_LMENU as usize] || down[VK_RMENU as usize] {
+            modifiers |= MOD_ALT;
+        }
+        let (validation_key, validation_pad) = shared.validation_bindings();
+        let routing = self.validation_chords.update(
+            ChordSample {
+                t_down: down[VK_T as usize],
+                modifiers,
+                buttons,
+            },
+            validation_key,
+            validation_pad,
+        );
         let pad_edge = |bit: u32| (buttons & bit) != 0 && (self.previous_buttons & bit) == 0;
         let chord = |bits: u32| (buttons & bits) == bits && (self.previous_buttons & bits) != bits;
+        let keyboard = !routing.suppress_keyboard;
+        let pad = !routing.suppress_pad;
         let lb = PAD_LEFT_SHOULDER;
-        result.menu = edge[menu_index] || chord(lb | PAD_VIEW);
-        result.pause = edge[VK_ESCAPE as usize] || pad_edge(PAD_MENU);
-        result.execute = edge[VK_G as usize] || chord(lb | PAD_RIGHT_THUMB);
-        result.throw_pressed = edge[VK_T as usize] || chord(lb | PAD_LEFT_THUMB);
-        result.release = edge[VK_SPACE as usize] || pad_edge(PAD_B);
-        result.accept = edge[VK_RETURN as usize] || pad_edge(PAD_A);
-        result.back = edge[VK_BACK as usize] || pad_edge(PAD_B);
-        result.up = edge[VK_UP as usize] || pad_edge(PAD_DPAD_UP);
-        result.down = edge[VK_DOWN as usize] || pad_edge(PAD_DPAD_DOWN);
-        result.left = edge[VK_LEFT as usize] || pad_edge(PAD_DPAD_LEFT);
-        result.right = edge[VK_RIGHT as usize] || pad_edge(PAD_DPAD_RIGHT);
+        result.menu = (keyboard && edge[menu_index]) || (pad && chord(lb | PAD_VIEW));
+        result.pause = (keyboard && edge[VK_ESCAPE as usize]) || (pad && pad_edge(PAD_MENU));
+        result.execute = (keyboard && edge[VK_G as usize]) || (pad && chord(lb | PAD_RIGHT_THUMB));
+        result.throw_pressed = routing.throw_pressed || (pad && chord(lb | PAD_LEFT_THUMB));
+        result.release = (keyboard && edge[VK_SPACE as usize]) || (pad && pad_edge(PAD_B));
+        result.accept = (keyboard && edge[VK_RETURN as usize]) || (pad && pad_edge(PAD_A));
+        result.back = (keyboard && edge[VK_BACK as usize]) || (pad && pad_edge(PAD_B));
+        result.up = (keyboard && edge[VK_UP as usize]) || (pad && pad_edge(PAD_DPAD_UP));
+        result.down = (keyboard && edge[VK_DOWN as usize]) || (pad && pad_edge(PAD_DPAD_DOWN));
+        result.left = (keyboard && edge[VK_LEFT as usize]) || (pad && pad_edge(PAD_DPAD_LEFT));
+        result.right = (keyboard && edge[VK_RIGHT as usize]) || (pad && pad_edge(PAD_DPAD_RIGHT));
+        result.consume_validation_keyboard = routing.suppress_keyboard;
+        result.consume_validation_pad = routing.suppress_pad;
 
         let mouse = shared.mouse_buttons.load(Ordering::Acquire);
         let mouse_edge = shared.mouse_fire_edge.swap(false, Ordering::AcqRel)
             || ((mouse & MOUSE_LEFT as u8) != 0 && (self.previous_mouse & MOUSE_LEFT as u8) == 0);
-        result.fire = mouse_edge || (right_trigger >= 0.5 && self.previous_right_trigger < 0.5);
+        result.fire =
+            mouse_edge || (pad && right_trigger >= 0.5 && self.previous_right_trigger < 0.5);
         self.previous_mouse = mouse;
         self.previous_buttons = buttons;
         self.previous_right_trigger = right_trigger;
+        if self.validation.active() {
+            // Real menu/pause remain cancellation routes.  Every other polled
+            // input is ignored while the controller supplies synthetic input.
+            result = InputState {
+                menu: result.menu,
+                pause: result.pause,
+                consume_validation_keyboard: result.consume_validation_keyboard,
+                consume_validation_pad: result.consume_validation_pad,
+                ..InputState::default()
+            };
+        }
         result
     }
 
@@ -778,12 +960,12 @@ impl Runtime {
             }
             return;
         }
-        const ITEMS: i32 = 9;
+        self.menu_index = self.menu_index.clamp(0, MENU_ITEM_COUNT - 1);
         if input.up {
-            self.menu_index = (self.menu_index + ITEMS - 1) % ITEMS;
+            self.menu_index = wrap_menu_index(self.menu_index, -1);
         }
         if input.down {
-            self.menu_index = (self.menu_index + 1) % ITEMS;
+            self.menu_index = wrap_menu_index(self.menu_index, 1);
         }
         let direction = i32::from(input.right) - i32::from(input.left);
         if direction != 0 {
@@ -798,8 +980,8 @@ impl Runtime {
         match self.menu_index {
             0 => {
                 shared.set_bool(&shared.config_enabled, direction > 0);
-                if direction < 0 && self.sequence_active {
-                    self.cleanup(shared, "disabled");
+                if direction < 0 {
+                    self.cancel_active(shared, CancellationSource::Disable, "disabled");
                 }
             }
             1 => shared.set_bool(&shared.config_controller, direction > 0),
@@ -847,7 +1029,11 @@ impl Runtime {
                 shared.delete_requested.store(true, Ordering::Release);
                 self.menu_open = false;
             }
-            8 => self.menu_open = false,
+            MENU_VALIDATION_INDEX => {
+                shared.validation_requested.store(true, Ordering::Release);
+                self.menu_open = false;
+            }
+            MENU_CLOSE_INDEX => self.menu_open = false,
             _ => {}
         }
     }
@@ -909,16 +1095,18 @@ impl Runtime {
 
     unsafe fn begin_time_scale(&mut self, shared: &Shared) {
         let begun = self.time_scale_owner.begin(|| shared.natives.time_scale());
+        let result = if begun {
+            TimeScaleResult::Unchanged
+        } else {
+            TimeScaleResult::Invalid
+        };
+        self.last_time_scale_result = Some(result);
         let baseline = self.time_scale_owner.baseline();
         let diagnostic = self.time_scale_diagnostic(
             shared,
             "begin",
             baseline,
-            if begun {
-                TimeScaleResult::Unchanged
-            } else {
-                TimeScaleResult::Invalid
-            },
+            result,
             baseline,
             self.time_scale_owner.last(),
         );
@@ -936,6 +1124,7 @@ impl Runtime {
 
     unsafe fn update_time_scale(&mut self, shared: &Shared) {
         if !self.sequence_active {
+            self.last_time_scale_result = Some(TimeScaleResult::Inactive);
             return;
         }
         let mut factor = 1.0_f32;
@@ -954,6 +1143,7 @@ impl Runtime {
             || shared.natives.time_scale(),
             |scale| shared.natives.set_time_scale(scale),
         );
+        self.last_time_scale_result = Some(result);
         let mut diagnostic = String::new();
         if result != TimeScaleResult::Inactive && result != TimeScaleResult::Unchanged {
             diagnostic = self.time_scale_diagnostic(
@@ -990,6 +1180,7 @@ impl Runtime {
             || shared.natives.time_scale(),
             |scale| shared.natives.set_time_scale(scale),
         );
+        self.last_time_scale_result = Some(result);
         let diagnostic =
             self.time_scale_diagnostic(shared, "restore", baseline, result, baseline, last);
         match result {
@@ -1054,6 +1245,18 @@ impl Runtime {
     unsafe fn is_test_dummy(&self, shared: &Shared, ped: Handle) -> bool {
         let mut value = 0_i32;
         shared.natives.decor_int(ped, test_decor_name(), &mut value) && value == TEST_DECOR_VALUE
+    }
+
+    unsafe fn test_dummy_serial(&self, shared: &Shared, ped: Handle) -> Option<u32> {
+        let mut value = 0_i32;
+        if !shared
+            .natives
+            .decor_int(ped, test_dummy_serial_name(), &mut value)
+        {
+            return None;
+        }
+        let serial = value as u32;
+        (serial != 0 && serial <= i32::MAX as u32).then_some(serial)
     }
 
     unsafe fn find_target(&mut self, shared: &Shared, player: Handle, out: &mut Handle) -> bool {
@@ -1145,14 +1348,114 @@ impl Runtime {
         candidates[(rotation as usize) % candidates.len()] as i32
     }
 
-    unsafe fn try_start(&mut self, shared: &Shared, throw_mode: bool, player_ready: bool) {
-        if !self.resources_ready || self.sequence_active || !player_ready {
-            return;
+    fn refuse_start(&mut self, status: &str) -> Result<StartOutcome, String> {
+        self.status = status.to_owned();
+        Ok(StartOutcome::Refused)
+    }
+
+    unsafe fn transform_matches(
+        &self,
+        shared: &Shared,
+        actor: Handle,
+        position: Vec3,
+        heading: f32,
+    ) -> bool {
+        let (Some(actual_position), Some(actual_heading)) = (
+            shared.natives.coords_checked(actor),
+            shared.natives.heading_checked(actor),
+        ) else {
+            return false;
+        };
+        finite_vec(actual_position)
+            && actual_heading.is_finite()
+            && distance_xy(actual_position, position) <= 0.01
+            && (actual_position.z - position.z).abs() <= 0.01
+            && wrap_pi(actual_heading - heading).abs() <= 0.001
+    }
+
+    unsafe fn validate_start_context(
+        &self,
+        shared: &Shared,
+        expected: &ValidationStart,
+    ) -> Result<(), String> {
+        let saved = &expected.saved;
+        let player = shared.natives.player_ped();
+        if player != saved.player || !self.valid_player(shared, player) {
+            return Err(format!(
+                "player changed or became invalid before mutation: expected={}:{:x} actual={}:{:x}",
+                saved.player.lo, saved.player.hi, player.lo, player.hi
+            ));
         }
+        let weapon = shared.natives.current_weapon(player);
+        let ammo_type = shared.natives.ammo_type(player, weapon);
+        if weapon != saved.weapon || ammo_type != saved.ammo_type {
+            return Err(format!(
+                "loadout changed before mutation: expected weapon={} type={} actual weapon={weapon} type={ammo_type}",
+                saved.weapon, saved.ammo_type
+            ));
+        }
+        let ammo = shared.natives.ammo(player, ammo_type);
+        if ammo != Some(expected.ammo) {
+            return Err(format!(
+                "ammo changed before mutation: expected={} actual={ammo:?}",
+                expected.ammo
+            ));
+        }
+        if shared.natives.exists_checked(expected.target) != Some(true)
+            || shared.natives.dead_checked(expected.target) != Some(false)
+            || !self.valid_target(shared, expected.target, player)
+            || !self.is_test_dummy(shared, expected.target)
+            || self.test_dummy_serial(shared, expected.target) != Some(expected.serial)
+        {
+            return Err(format!(
+                "target identity/tag/liveness changed before mutation: expected={}:{:x}/serial={}",
+                expected.target.lo, expected.target.hi, expected.serial
+            ));
+        }
+        Ok(())
+    }
+
+    unsafe fn try_start(&mut self, shared: &Shared, throw_mode: bool, player_ready: bool) {
+        match self.try_start_internal(shared, throw_mode, player_ready, None) {
+            Ok(_) => {}
+            Err(error) => {
+                self.status = error.clone();
+                if self.sequence_active {
+                    self.cleanup(shared, &error);
+                } else {
+                    self.finish_cleanup(&error);
+                }
+                shared.log(LogLevel::Warn, &error);
+            }
+        }
+    }
+
+    unsafe fn try_start_validated(
+        &mut self,
+        shared: &Shared,
+        expected: &ValidationStart,
+        throw_mode: bool,
+    ) -> Result<StartOutcome, String> {
+        self.try_start_internal(shared, throw_mode, true, Some(expected))
+    }
+
+    unsafe fn try_start_internal(
+        &mut self,
+        shared: &Shared,
+        throw_mode: bool,
+        player_ready: bool,
+        expected: Option<&ValidationStart>,
+    ) -> Result<StartOutcome, String> {
+        if !self.resources_ready || self.sequence_active || !player_ready {
+            return self.refuse_start("Gun Fu is not ready to start.");
+        }
+        if let Some(expected) = expected {
+            self.validate_start_context(shared, expected)?;
+        }
+
         self.player = shared.natives.player_ped();
         if !self.valid_player(shared, self.player) {
-            self.status = "Get out of the vehicle and stand up first.".to_owned();
-            return;
+            return self.refuse_start("Get out of the vehicle and stand up first.");
         }
         self.weapon = shared.natives.current_weapon(self.player);
         let group = shared.natives.weapon_group(self.weapon);
@@ -1160,23 +1463,36 @@ impl Runtime {
             || ((group as u32) != joaat(b"GROUP_PISTOL")
                 && (group as u32) != joaat(b"GROUP_REVOLVER"))
         {
-            self.status = "Take a pistol in your hand first.".to_owned();
-            return;
+            return self.refuse_start("Take a pistol in your hand first.");
         }
         self.ammo_type = shared.natives.ammo_type(self.player, self.weapon);
         let available_ammo = self.ammo(shared);
         if self.ammo_type == 0 || available_ammo.is_none() {
-            self.status = "Ammo could not be read.".to_owned();
-            return;
+            return self.refuse_start("Ammo could not be read.");
         }
         let available_ammo = available_ammo.unwrap();
-        if available_ammo == 0 {
-            self.status = "No ammo left.".to_owned();
-            return;
+        if let Some(expected) = expected
+            && (self.player != expected.saved.player
+                || self.weapon != expected.saved.weapon
+                || self.ammo_type != expected.saved.ammo_type
+                || available_ammo != expected.ammo)
+        {
+            return Err("player/loadout/ammo changed during start resolution".to_owned());
         }
+        if available_ammo == 0 {
+            return self.refuse_start("No ammo left.");
+        }
+
         let mut target = Handle::default();
-        if !self.find_target(shared, self.player, &mut target) {
-            return;
+        if let Some(expected) = expected {
+            // Deliberately no second unconstrained search for validation.
+            target = expected.target;
+        } else if !self.find_target(shared, self.player, &mut target) {
+            let status = self.status.clone();
+            return self.refuse_start(&status);
+        }
+        if let Some(expected) = expected {
+            self.validate_start_context(shared, expected)?;
         }
         let orientation_class = self.orientation(shared, self.player, target);
         let clip_index = if throw_mode {
@@ -1185,8 +1501,15 @@ impl Runtime {
             self.select_clip(shared, orientation_class, available_ammo)
         };
         if !throw_mode && clip_index < 0 {
-            self.status = "None of the executions fits here or your remaining ammo.".to_owned();
-            return;
+            return self.refuse_start("None of the executions fits here or your remaining ammo.");
+        }
+        if let Some(expected) = expected
+            && clip_index != expected.expected_clip
+        {
+            return Err(format!(
+                "clip changed before mutation: expected={} actual={clip_index}",
+                expected.expected_clip
+            ));
         }
         self.target = target;
         self.active_clip = clip_index;
@@ -1196,10 +1519,27 @@ impl Runtime {
         } else {
             resources.gfu.clips[clip_index as usize].placement
         };
-        let player_position = shared.natives.coords(self.player);
-        let player_heading = shared.natives.heading(self.player);
-        let target_position = shared.natives.coords(self.target);
-        let target_heading = shared.natives.heading(self.target);
+        let (
+            Some(player_position),
+            Some(player_heading),
+            Some(target_position),
+            Some(target_heading),
+        ) = (
+            shared.natives.coords_checked(self.player),
+            shared.natives.heading_checked(self.player),
+            shared.natives.coords_checked(self.target),
+            shared.natives.heading_checked(self.target),
+        )
+        else {
+            return self.refuse_start("Actor transforms could not be read.");
+        };
+        if !finite_vec(player_position)
+            || !finite_vec(target_position)
+            || !player_heading.is_finite()
+            || !target_heading.is_finite()
+        {
+            return self.refuse_start("Actor transforms were non-finite.");
+        }
         let mut sequence = make_sequence_placement(
             player_position,
             player_heading,
@@ -1209,9 +1549,6 @@ impl Runtime {
             throw_mode,
             orientation_class,
         );
-
-        // Keep the original entity origin one metre above the latched ground.
-        // A failed probe deliberately leaves `ground` unchanged.
         let mut ground = player_position.z;
         let probe_z = max_f32(player_position.z, target_position.z) + 2.0;
         let probe = Vec3 {
@@ -1223,64 +1560,83 @@ impl Runtime {
         sequence.player.desired_position.z = ground + 1.0;
         sequence.target.desired_position.z = ground + 1.0;
 
-        // Validate the final shared placement, then restore the captured
-        // initial transforms. Later mode changes never recapture these pairs.
-        shared.natives.set_coords_heading(
+        if let Some(expected) = expected {
+            self.validate_start_context(shared, expected)?;
+        }
+        let player_probe = shared.natives.set_coords_heading(
             self.player,
             sequence.player.desired_position,
             sequence.player.desired_heading,
         );
-        shared.natives.set_coords_heading(
+        let target_probe = shared.natives.set_coords_heading(
             self.target,
             sequence.target.desired_position,
             sequence.target.desired_heading,
         );
         let room = shared.natives.clear_los(self.player, self.target);
-        shared
-            .natives
-            .set_coords_heading(self.player, player_position, player_heading);
-        shared
-            .natives
-            .set_coords_heading(self.target, target_position, target_heading);
+        let player_restore =
+            shared
+                .natives
+                .set_coords_heading(self.player, player_position, player_heading);
+        let target_restore =
+            shared
+                .natives
+                .set_coords_heading(self.target, target_position, target_heading);
+        if !player_probe || !target_probe || !player_restore || !target_restore {
+            return self.refuse_start("Placement write/restoration failed.");
+        }
+        if expected.is_some()
+            && (!self.transform_matches(shared, self.player, player_position, player_heading)
+                || !self.transform_matches(shared, self.target, target_position, target_heading))
+        {
+            return Err("placement restoration readback differed".to_owned());
+        }
         if !room {
-            self.status = "There's no room, or something is in the way.".to_owned();
             self.player = Handle::default();
             self.target = Handle::default();
-            return;
+            return self.refuse_start("There's no room, or something is in the way.");
         }
 
-        self.saved_health = shared.natives.health(self.target).max(1);
-        self.saved_max_health = self
-            .saved_health
-            .max(shared.natives.max_health(self.target));
-        self.saved_player_can_damage = shared.natives.can_be_damaged(self.player);
-        self.saved_target_can_damage = shared.natives.can_be_damaged(self.target);
+        if let Some(expected) = expected {
+            self.validate_start_context(shared, expected)?;
+        }
+        let (
+            Some(target_health),
+            Some(target_max_health),
+            Some(player_can_damage),
+            Some(target_can_damage),
+        ) = (
+            shared.natives.health(self.target),
+            shared.natives.max_health(self.target),
+            shared.natives.can_be_damaged(self.player),
+            shared.natives.can_be_damaged(self.target),
+        )
+        else {
+            return self.refuse_start("Target health or damage flags could not be read.");
+        };
+        self.saved_health = target_health.max(1);
+        self.saved_max_health = self.saved_health.max(target_max_health);
+        self.saved_player_can_damage = player_can_damage;
+        self.saved_target_can_damage = target_can_damage;
         self.damage_dealt = 0;
         self.last_target_health = 2000;
         self.ammo_debt_active = false;
         self.lethal_pending = false;
         self.lethal_stage = 0;
+        self.lethal_timer = 0.0;
         self.shots_fired = 0;
-        shared.natives.mission_entity(self.target);
-        shared.natives.block_events(self.target, true);
-        shared.natives.keep_task(self.target, true);
-        shared.natives.clear_tasks(self.target);
-        shared.natives.stand_still(self.target, 60_000);
-        shared.natives.can_ragdoll(self.target, false);
-        shared.natives.set_max_health(self.target, 2000);
-        shared.natives.set_health(self.target, 2000);
-        shared.natives.freeze(self.target, true);
-        shared.natives.freeze(self.player, true);
-        shared.natives.invincible(self.player, true);
-        if !shared.natives.weapon_ready(self.player) {
-            shared.natives.refill_current_weapon(self.player);
-        }
+        self.shot_context = Some(ShotContext {
+            player: self.player,
+            target: self.target,
+            weapon: self.weapon,
+            ammo_type: self.ammo_type,
+            serial: expected.map(|expected| expected.serial),
+        });
         self.mode = if throw_mode {
             Mode::Throw
         } else {
             Mode::Execution
         };
-        self.begin_time_scale(shared);
         self.sequence_active = true;
         self.paused = false;
         self.ground = false;
@@ -1301,21 +1657,79 @@ impl Runtime {
         self.transition_active = false;
         self.grid_axes_initialized = false;
         self.next_frozen_pose = None;
-        let generation = shared.generation.load(Ordering::Acquire);
-        shared.emit_clear(generation);
-        let _ = shared.generation.fetch_add(1, Ordering::AcqRel);
         self.player_motion = ActorMotion::default();
         self.target_motion = ActorMotion::default();
         self.player_motion.handle = self.player;
         self.target_motion.handle = self.target;
         self.player_motion.placement = sequence.player;
         self.target_motion.placement = sequence.target;
+        self.begin_time_scale(shared);
+        let generation = shared.generation.load(Ordering::Acquire);
+        shared.emit_clear(generation);
+        let _ = shared.generation.fetch_add(1, Ordering::AcqRel);
+
+        macro_rules! start_write {
+            ($expression:expr, $name:expr) => {{
+                if let Some(expected) = expected {
+                    if let Err(error) = self.validate_start_context(shared, expected) {
+                        self.cleanup(shared, &error);
+                        return Err(error);
+                    }
+                }
+                let ok = $expression;
+                if !ok {
+                    let error = format!("start native write failed: {}", $name);
+                    self.cleanup(shared, &error);
+                    return Err(error);
+                }
+            }};
+        }
+
+        start_write!(shared.natives.mission_entity(self.target), "mission_entity");
+        start_write!(
+            shared.natives.block_events(self.target, true),
+            "block_events"
+        );
+        start_write!(shared.natives.keep_task(self.target, true), "keep_task");
+        start_write!(shared.natives.clear_tasks(self.target), "clear_tasks");
+        start_write!(
+            shared.natives.stand_still(self.target, 60_000),
+            "stand_still"
+        );
+        start_write!(
+            shared.natives.can_ragdoll(self.target, false),
+            "can_ragdoll"
+        );
+        start_write!(
+            shared.natives.set_max_health(self.target, 2000),
+            "set_max_health"
+        );
+        start_write!(shared.natives.set_health(self.target, 2000), "set_health");
+        start_write!(shared.natives.freeze(self.target, true), "freeze target");
+        start_write!(shared.natives.freeze(self.player, true), "freeze player");
+        start_write!(
+            shared.natives.invincible(self.player, true),
+            "invincible player"
+        );
+        if !shared.natives.weapon_ready(self.player) {
+            if expected.is_some() {
+                let error = "validation requires a ready weapon; refill is forbidden".to_owned();
+                self.cleanup(shared, &error);
+                return Err(error);
+            }
+            start_write!(
+                shared.natives.refill_current_weapon(self.player),
+                "refill weapon"
+            );
+        }
+
         let bone_ids = &shared.resources().gfu.bone_ids;
         let player_bones_ready = resolve_bones(shared, &mut self.player_motion, bone_ids, "player");
         let target_bones_ready = resolve_bones(shared, &mut self.target_motion, bone_ids, "target");
         if !player_bones_ready || !target_bones_ready {
-            self.cleanup(shared, "the game's skeleton could not be read");
-            return;
+            let error = "the game's skeleton could not be read".to_owned();
+            self.cleanup(shared, &error);
+            return Err(error);
         }
         if !throw_mode {
             self.last_clip = clip_index;
@@ -1329,6 +1743,118 @@ impl Runtime {
             )
         };
         shared.log(LogLevel::Info, &self.status);
+        Ok(StartOutcome::Started)
+    }
+
+    unsafe fn update_sequence(
+        &mut self,
+        shared: &Shared,
+        input: &InputState,
+        delta: f32,
+    ) -> PortResult<()> {
+        match sequence_tick_gate(self.paused, input.pause) {
+            SequenceTickGate::TogglePauseAndReturn => {
+                self.paused = !self.paused;
+                self.status = if self.paused {
+                    "Paused. Esc/Menu resumes.".to_owned()
+                } else {
+                    "Resumed.".to_owned()
+                };
+                self.update_time_scale(shared);
+                if self.paused {
+                    self.refresh_frozen_poses(shared)?;
+                }
+                // A pause edge consumes the whole tick.  In particular,
+                // handle_sequence_input cannot also release/fire/start a finish.
+                self.block_menu_input(shared);
+                return Ok(());
+            }
+            SequenceTickGate::PausedReturn => {
+                self.update_time_scale(shared);
+                self.refresh_frozen_poses(shared)?;
+                self.block_menu_input(shared);
+                return Ok(());
+            }
+            SequenceTickGate::RunInputAndUpdate => {}
+        }
+        self.handle_sequence_input(shared, input);
+        if !self.sequence_active {
+            return Ok(());
+        }
+        self.update_time_scale(shared);
+        self.block_sequence_input(shared);
+        shared.natives.no_collision(self.player, self.target, true);
+        shared.natives.no_collision(self.target, self.player, true);
+        self.observe_target_damage(shared);
+        self.update_lethal_fallback(shared, delta);
+        let _ = self.account_ammo(shared, false);
+        if !self.sequence_active {
+            return Ok(());
+        }
+        match self.mode {
+            Mode::Execution => self.update_execution(shared, delta)?,
+            Mode::Throw | Mode::Down | Mode::ExecuteS | Mode::ExecuteG | Mode::Up => {
+                self.update_hold_transition(shared, delta)?
+            }
+            Mode::Hold => self.update_holding(shared, delta)?,
+            Mode::Idle => {}
+        }
+        Ok(())
+    }
+
+    fn start_validation(&mut self, shared: &Shared) {
+        let (runner, outcome) =
+            catch_runner_unwind(std::mem::take(&mut self.validation), |runner| {
+                let mut driver = RuntimeValidationDriver {
+                    runtime: self,
+                    shared,
+                };
+                runner.start(&mut driver);
+            });
+        self.validation = runner;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn cancel_validation(&mut self, shared: &Shared, source: CancellationSource, detail: &str) {
+        shared.validation_requested.store(false, Ordering::Release);
+        let (runner, outcome) =
+            catch_runner_unwind(std::mem::take(&mut self.validation), |runner| {
+                let mut driver = RuntimeValidationDriver {
+                    runtime: self,
+                    shared,
+                };
+                runner.cancel(&mut driver, source, detail);
+            });
+        self.validation = runner;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    fn tick_validation(&mut self, shared: &Shared, delta: f32) {
+        let (runner, outcome) =
+            catch_runner_unwind(std::mem::take(&mut self.validation), |runner| {
+                let mut driver = RuntimeValidationDriver {
+                    runtime: self,
+                    shared,
+                };
+                runner.tick(&mut driver, delta);
+            });
+        self.validation = runner;
+        if let Err(payload) = outcome {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    unsafe fn cancel_active(&mut self, shared: &Shared, source: CancellationSource, reason: &str) {
+        shared.validation_requested.store(false, Ordering::Release);
+        if self.validation.active() {
+            self.cancel_validation(shared, source, reason);
+        } else if self.sequence_active {
+            self.cleanup(shared, reason);
+        }
     }
 
     unsafe fn tick(
@@ -1345,39 +1871,98 @@ impl Runtime {
         };
         let input = self.read_input(shared);
         self.fire_requested = false;
+        if (input.consume_validation_keyboard || input.consume_validation_pad)
+            && (shared.host.raw().input.block_title as usize) != 0
+        {
+            let mut mask = 0;
+            if input.consume_validation_keyboard {
+                mask |= BLOCK_KEYBOARD;
+            }
+            if input.consume_validation_pad {
+                mask |= BLOCK_ALL_PAD;
+            }
+            shared.host.input().block_title(mask);
+        }
+        let external_dummy_request = shared.spawn_requested.load(Ordering::Acquire)
+            || shared.spawn_back_requested.load(Ordering::Acquire)
+            || shared.delete_requested.load(Ordering::Acquire);
+        if self.validation.active() && external_dummy_request {
+            self.cancel_validation(
+                shared,
+                CancellationSource::External,
+                "an external dummy request arrived",
+            );
+            if self.validation.cleanup_pending() {
+                // Do not let a new spawn/delete mutate actors while scoped
+                // cleanup is still establishing restoration and removal.
+                shared.spawn_requested.store(false, Ordering::Release);
+                shared.spawn_back_requested.store(false, Ordering::Release);
+                shared.delete_requested.store(false, Ordering::Release);
+                self.block_menu_input(shared);
+                self.tick_validation(shared, delta);
+                self.draw_hud(shared);
+                return Ok(());
+            }
+        }
         let spawn_back = shared.spawn_back_requested.swap(false, Ordering::AcqRel);
         let spawn_front = shared.spawn_requested.swap(false, Ordering::AcqRel);
         if spawn_back || spawn_front {
-            self.request_test_dummy(shared, player_ready, spawn_back)?;
+            let _ = self.request_test_dummy(shared, player_ready, spawn_back)?;
         }
         if shared.delete_requested.swap(false, Ordering::AcqRel) {
-            self.delete_test_dummy(shared);
+            let _ = self.delete_test_dummy(shared);
         }
         if !shared.config_bool(&shared.config_enabled, true) {
-            if self.sequence_active {
-                self.cleanup(shared, "disabled");
-            }
+            shared.validation_requested.store(false, Ordering::Release);
+            let source =
+                outer_cancellation_source(self.validation.active(), true, false, false, false)
+                    .unwrap_or(CancellationSource::Disable);
+            self.cancel_active(shared, source, "disabled");
             self.menu_open = false;
+            if self.validation.cleanup_pending() {
+                self.block_menu_input(shared);
+                self.tick_validation(shared, delta);
+            }
+            self.draw_hud(shared);
             return Ok(());
         }
 
         // A menu must never postpone actor-loss cleanup and leave time frozen.
-        if self.sequence_active {
+        if self.sequence_active || self.validation.active() {
             let menu_player = shared.natives.player_ped();
-            if !player_ready
-                || !menu_player.valid()
-                || menu_player != self.player
-                || !shared.natives.exists(self.player)
-                || !shared.natives.exists(self.target)
-            {
-                self.cleanup(
+            let expected_player = if self.sequence_active {
+                self.player
+            } else {
+                self.validation.player().unwrap_or(menu_player)
+            };
+            let actor_lost = actor_loss_detected(
+                player_ready,
+                menu_player,
+                expected_player,
+                shared.natives.exists_checked(expected_player),
+                self.sequence_active,
+                shared.natives.exists_checked(self.target),
+            );
+            let source = outer_cancellation_source(
+                self.validation.active(),
+                false,
+                actor_lost,
+                false,
+                false,
+            );
+            if actor_lost {
+                self.cancel_active(
                     shared,
+                    source.unwrap_or(CancellationSource::ActorLoss),
                     if player_ready {
                         "cut short: an actor is gone"
                     } else {
                         "cut short: you're gone"
                     },
                 );
+                if self.validation.cleanup_pending() {
+                    self.tick_validation(shared, delta);
+                }
                 self.draw_hud(shared);
                 return Ok(());
             }
@@ -1385,7 +1970,16 @@ impl Runtime {
 
         let menu_was_open = self.menu_open;
         self.handle_menu(shared, &input);
-        if self.menu_open || menu_was_open {
+        if menu_tick_consumed(self.menu_open, menu_was_open) {
+            if self.validation.active() {
+                let source = outer_cancellation_source(true, false, false, true, input.pause)
+                    .unwrap_or(CancellationSource::Menu);
+                self.cancel_validation(shared, source, "menu opened");
+            } else if shared.validation_requested.load(Ordering::Acquire) {
+                // Preserve the existing menu-close consumption tick.  The
+                // queued validation start is handled on the following tick.
+                self.menu_open = false;
+            }
             if self.sequence_active {
                 self.update_time_scale(shared);
                 if self.menu_open || self.paused {
@@ -1398,62 +1992,86 @@ impl Runtime {
             return Ok(());
         }
         if !player_ready {
-            if self.sequence_active {
-                self.cleanup(shared, "cut short: you're gone");
-            }
+            self.cancel_active(
+                shared,
+                CancellationSource::ActorLoss,
+                "cut short: you're gone",
+            );
             self.draw_hud(shared);
             return Ok(());
         }
         let current_player = shared.natives.player_ped();
-        if self.sequence_active {
-            if !current_player.valid()
-                || current_player != self.player
-                || !shared.natives.exists(self.player)
-                || !shared.natives.exists(self.target)
-            {
-                self.cleanup(shared, "cut short: an actor is gone");
-                self.draw_hud(shared);
-                return Ok(());
-            }
-            if input.pause {
-                self.paused = !self.paused;
-                self.status = if self.paused {
-                    "Paused. Esc/Menu resumes.".to_owned()
-                } else {
-                    "Resumed.".to_owned()
-                };
-            }
-            self.handle_sequence_input(shared, &input);
-            if !self.sequence_active {
-                self.draw_hud(shared);
-                return Ok(());
-            }
-            if self.paused {
-                self.update_time_scale(shared);
-                self.refresh_frozen_poses(shared)?;
-                self.block_menu_input(shared);
-                self.draw_hud(shared);
-                return Ok(());
-            }
-            self.update_time_scale(shared);
-            self.block_sequence_input(shared);
-            shared.natives.no_collision(self.player, self.target, true);
-            shared.natives.no_collision(self.target, self.player, true);
-            self.observe_target_damage(shared);
-            self.update_lethal_fallback(shared, delta);
-            let _ = self.account_ammo(shared, false);
-            if !self.sequence_active {
-                self.draw_hud(shared);
-                return Ok(());
-            }
-            match self.mode {
-                Mode::Execution => self.update_execution(shared, delta)?,
-                Mode::Throw | Mode::Down | Mode::ExecuteS | Mode::ExecuteG | Mode::Up => {
-                    self.update_hold_transition(shared, delta)?
+        if self.sequence_active || self.validation.active() {
+            let expected_player = if self.sequence_active {
+                self.player
+            } else {
+                self.validation.player().unwrap_or(current_player)
+            };
+            let actor_lost = actor_loss_detected(
+                player_ready,
+                current_player,
+                expected_player,
+                shared.natives.exists_checked(expected_player),
+                self.sequence_active,
+                shared.natives.exists_checked(self.target),
+            );
+            let source = outer_cancellation_source(
+                self.validation.active(),
+                false,
+                actor_lost,
+                false,
+                false,
+            );
+            if actor_lost {
+                self.cancel_active(
+                    shared,
+                    source.unwrap_or(CancellationSource::ActorLoss),
+                    "cut short: an actor is gone",
+                );
+                if self.validation.cleanup_pending() {
+                    self.tick_validation(shared, delta);
                 }
-                Mode::Hold => self.update_holding(shared, delta)?,
-                Mode::Idle => {}
+                self.draw_hud(shared);
+                return Ok(());
             }
+        }
+        if self.validation.active() && input.pause {
+            let source = outer_cancellation_source(true, false, false, false, true)
+                .unwrap_or(CancellationSource::Pause);
+            self.cancel_validation(shared, source, "pause requested");
+            self.block_menu_input(shared);
+            if self.validation.cleanup_pending() {
+                self.tick_validation(shared, delta);
+            }
+            self.draw_hud(shared);
+            return Ok(());
+        }
+
+        let hosted_validation = shared.validation_requested.swap(false, Ordering::AcqRel);
+        if hosted_validation {
+            if self.validation.active() {
+                self.cancel_validation(
+                    shared,
+                    CancellationSource::Trigger,
+                    "trigger pressed again",
+                );
+            } else if self.sequence_active {
+                shared.log(
+                    LogLevel::Warn,
+                    "Gun Fu validation request rejected: finish the active sequence first",
+                );
+                self.status = "Finish the active sequence before validation.".to_owned();
+            } else {
+                self.start_validation(shared);
+            }
+        }
+        if self.validation.active() {
+            // Host Action consumption covers the trigger chord.  This separate
+            // title gate covers all polled input for the complete runner.
+            self.block_menu_input(shared);
+            self.tick_validation(shared, delta);
+        } else if self.sequence_active {
+            self.update_sequence(shared, &input, delta)?;
         } else {
             self.player = current_player;
             if input.execute {
@@ -1464,6 +2082,476 @@ impl Runtime {
         }
         self.draw_hud(shared);
         Ok(())
+    }
+}
+
+impl Runtime {
+    unsafe fn shot_observation(&self, shared: &Shared, _expected: &ShotContext) -> ShotObservation {
+        let player = shared.natives.player_ped();
+        let weapon = shared.natives.current_weapon(player);
+        let target = self.target;
+        let target_exists = shared.natives.exists_checked(target);
+        ShotObservation {
+            player,
+            player_valid: self.valid_player(shared, player),
+            weapon,
+            ammo_type: shared.natives.ammo_type(player, weapon),
+            target,
+            target_exists,
+            target_dead: shared.natives.dead_checked(target),
+            target_valid: target_exists == Some(true) && self.valid_target(shared, target, player),
+            target_tagged: self.is_test_dummy(shared, target),
+            target_serial: self.test_dummy_serial(shared, target),
+        }
+    }
+
+    fn shot_timing(&self, shared: &Shared, delta: f32) -> (bool, bool) {
+        let shot = match self.mode {
+            Mode::Execution if self.waiting && self.active_clip >= 0 => shared
+                .resources()
+                .gfu
+                .clips
+                .get(self.active_clip as usize)
+                .and_then(|clip| clip.shot_slots.get(self.next_shot as usize))
+                .map(|shot| (true, *shot)),
+            Mode::ExecuteS | Mode::ExecuteG => {
+                let hold =
+                    &shared.resources().gfh.holds[if self.mode == Mode::ExecuteS { 1 } else { 3 }];
+                hold.shot_slots
+                    .get(self.next_shot as usize)
+                    .map(|shot| (self.state_time + delta >= shot.time, *shot))
+            }
+            _ => None,
+        };
+        shot.map_or((false, false), |(pending, shot)| (pending, shot.type_ == 1))
+    }
+}
+
+struct RuntimeValidationDriver<'a> {
+    runtime: &'a mut Runtime,
+    shared: &'a Shared,
+}
+
+impl RuntimeValidationDriver<'_> {
+    fn set_ammo_impl(&mut self, ammo: i32) -> Result<(), String> {
+        if ammo < 0 {
+            return Err(format!("validation requires finite ammo, got {ammo}"));
+        }
+        // SAFETY: script-thread driver; expected identity is checked before writing.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            let weapon = self.shared.natives.current_weapon(player);
+            let ammo_type = self.shared.natives.ammo_type(player, weapon);
+            if player != self.runtime.player
+                || weapon != self.runtime.weapon
+                || ammo_type != self.runtime.ammo_type
+                || self.shared.natives.exists_checked(player) != Some(true)
+            {
+                return Err("cannot set ammo: player/loadout changed".to_owned());
+            }
+            if ammo_type == 0 || !self.shared.natives.set_ammo(player, ammo_type, ammo) {
+                return Err("cannot set ammo: native invocation failed".to_owned());
+            }
+            let actual = self.shared.natives.ammo(player, ammo_type);
+            if actual != Some(ammo) {
+                return Err(format!(
+                    "ammo write readback expected={ammo} actual={actual:?}"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+impl ValidationDriver for RuntimeValidationDriver<'_> {
+    fn snapshot(&mut self) -> ValidationSnapshot {
+        // SAFETY: the driver is created only on the script thread.  This reads
+        // actual state and never substitutes a newly resolved player handle.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            let weapon = self.shared.natives.current_weapon(player);
+            let ammo_type = self.shared.natives.ammo_type(player, weapon);
+            let ammo = self.shared.natives.ammo(player, ammo_type);
+            let target = self.runtime.target;
+            let target_exists = shared_target_exists(self.shared, target);
+            ValidationSnapshot {
+                sequence_active: self.runtime.sequence_active,
+                mode: self.runtime.mode,
+                active_clip: self.runtime.active_clip,
+                waiting: self.runtime.waiting,
+                next_shot: self.runtime.next_shot,
+                shots_fired: self.runtime.shots_fired,
+                ground: self.runtime.ground,
+                paused: self.runtime.paused,
+                menu_open: self.runtime.menu_open,
+                enabled: self.shared.config_bool(&self.shared.config_enabled, true),
+                overlay: self.shared.config_bool(&self.shared.config_overlay, true),
+                ammo,
+                target,
+                target_exists,
+                target_valid: target_exists == Some(true)
+                    && self.runtime.valid_target(self.shared, target, player),
+                target_dead: self.shared.natives.dead_checked(target),
+                target_serial: self.runtime.test_dummy_serial(self.shared, target),
+                target_health: self.shared.natives.health(target),
+                lethal_pending: self.runtime.lethal_pending,
+                player,
+                player_exists: self.shared.natives.exists_checked(player),
+                player_valid: self.runtime.valid_player(self.shared, player),
+                weapon,
+                ammo_type,
+                status: self.runtime.status.clone(),
+                time_scale: TimeScaleSnapshot {
+                    result: self.runtime.last_time_scale_result,
+                    active: self.runtime.time_scale_owner.active(),
+                    baseline: self.runtime.time_scale_owner.baseline(),
+                    last: self.runtime.time_scale_owner.last(),
+                    current: self.shared.natives.time_scale(),
+                },
+            }
+        }
+    }
+
+    fn log(&mut self, level: ValidationLogLevel, text: &str) {
+        let level = match level {
+            ValidationLogLevel::Info => LogLevel::Info,
+            ValidationLogLevel::Warn => LogLevel::Warn,
+            ValidationLogLevel::Error => LogLevel::Error,
+        };
+        self.shared.log(level, text);
+    }
+
+    fn set_status(&mut self, text: &str) {
+        self.runtime.status = text.to_owned();
+    }
+
+    fn capture_state(&mut self) -> Result<ValidationState, String> {
+        // SAFETY: validation starts from the script-thread tick.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            if !self.runtime.valid_player(self.shared, player) {
+                return Err("player is not ready".to_owned());
+            }
+            let weapon = self.shared.natives.current_weapon(player);
+            let ammo_type = self.shared.natives.ammo_type(player, weapon);
+            let ammo = self.shared.natives.ammo(player, ammo_type);
+            if weapon == 0 || ammo_type == 0 {
+                return Err("current weapon/ammo type is unavailable".to_owned());
+            }
+            let Some(ammo) = ammo else {
+                return Err("ammo could not be read".to_owned());
+            };
+            if ammo < 0 {
+                return Err("unlimited ammo cannot be restored with SET_AMMO".to_owned());
+            }
+            let (Some(position), Some(heading)) = (
+                self.shared.natives.coords_checked(player),
+                self.shared.natives.heading_checked(player),
+            ) else {
+                return Err("player transform could not be read".to_owned());
+            };
+            if !finite_vec(position) || !heading.is_finite() {
+                return Err("player transform was non-finite".to_owned());
+            }
+            self.runtime.player = player;
+            self.runtime.weapon = weapon;
+            self.runtime.ammo_type = ammo_type;
+            Ok(ValidationState {
+                player,
+                weapon,
+                ammo_type,
+                ammo,
+                preferred_clip: self.shared.config_choice(&self.shared.config_clip),
+                overlay: self.shared.config_bool(&self.shared.config_overlay, true),
+                slow_motion: self
+                    .shared
+                    .config_bool(&self.shared.config_slow_motion, true),
+                enabled: self.shared.config_bool(&self.shared.config_enabled, true),
+                position,
+                heading,
+            })
+        }
+    }
+
+    fn restore_state(
+        &mut self,
+        state: &ValidationState,
+        preserve_disabled: bool,
+    ) -> Result<(), String> {
+        let enabled = if preserve_disabled {
+            false
+        } else {
+            state.enabled
+        };
+        self.shared
+            .set_choice(&self.shared.config_clip, state.preferred_clip);
+        self.shared
+            .set_bool(&self.shared.config_overlay, state.overlay);
+        self.shared
+            .set_bool(&self.shared.config_slow_motion, state.slow_motion);
+        self.shared.set_bool(&self.shared.config_enabled, enabled);
+        let mut errors = Vec::new();
+        if self.shared.config_choice(&self.shared.config_clip) != state.preferred_clip
+            || self.shared.config_bool(&self.shared.config_overlay, true) != state.overlay
+            || self
+                .shared
+                .config_bool(&self.shared.config_slow_motion, true)
+                != state.slow_motion
+            || self.shared.config_bool(&self.shared.config_enabled, true) != enabled
+        {
+            errors.push("config readback differed".to_owned());
+        }
+        // SAFETY: restoration is on the script thread and never writes ammo or
+        // transforms through a changed player/loadout identity.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            if player != state.player || self.shared.natives.exists_checked(player) != Some(true) {
+                errors
+                    .push("player changed or was lost; native restoration unavailable".to_owned());
+            } else {
+                let weapon = self.shared.natives.current_weapon(player);
+                let ammo_type = self.shared.natives.ammo_type(player, weapon);
+                if weapon != state.weapon || ammo_type != state.ammo_type {
+                    errors.push(format!(
+                        "loadout changed and no supported weapon-restore path exists: expected weapon={} type={} actual weapon={weapon} type={ammo_type}",
+                        state.weapon, state.ammo_type
+                    ));
+                } else {
+                    if !self
+                        .shared
+                        .natives
+                        .set_ammo(player, state.ammo_type, state.ammo)
+                    {
+                        errors.push("ammo restoration invocation failed".to_owned());
+                    }
+                    let actual = self.shared.natives.ammo(player, state.ammo_type);
+                    if actual != Some(state.ammo) {
+                        errors.push(format!(
+                            "ammo readback expected={} actual={actual:?}",
+                            state.ammo
+                        ));
+                    }
+                }
+                if !self
+                    .shared
+                    .natives
+                    .set_coords_heading(player, state.position, state.heading)
+                {
+                    errors.push("transform restoration invocation failed".to_owned());
+                }
+                if !self.runtime.transform_matches(
+                    self.shared,
+                    player,
+                    state.position,
+                    state.heading,
+                ) {
+                    errors.push("transform readback differed".to_owned());
+                }
+            }
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+
+    fn configure_scenario(
+        &mut self,
+        expected: &ValidationState,
+        enabled: bool,
+        preferred_clip: u32,
+        overlay: bool,
+        slow_motion: bool,
+        ammo: i32,
+    ) -> Result<(), String> {
+        // SAFETY: verify the captured loadout before any scenario write.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            let weapon = self.shared.natives.current_weapon(player);
+            let ammo_type = self.shared.natives.ammo_type(player, weapon);
+            if player != expected.player
+                || self.shared.natives.exists_checked(player) != Some(true)
+                || weapon != expected.weapon
+                || ammo_type != expected.ammo_type
+            {
+                return Err(format!(
+                    "loadout changed before scenario; expected player={}:{:x} weapon={} type={} actual player={}:{:x} weapon={weapon} type={ammo_type}",
+                    expected.player.lo,
+                    expected.player.hi,
+                    expected.weapon,
+                    expected.ammo_type,
+                    player.lo,
+                    player.hi
+                ));
+            }
+            self.runtime.player = player;
+            self.runtime.weapon = weapon;
+            self.runtime.ammo_type = ammo_type;
+        }
+        self.shared.set_bool(&self.shared.config_enabled, enabled);
+        self.shared
+            .set_choice(&self.shared.config_clip, preferred_clip);
+        self.shared.set_bool(&self.shared.config_overlay, overlay);
+        self.shared
+            .set_bool(&self.shared.config_slow_motion, slow_motion);
+        if self.shared.config_bool(&self.shared.config_enabled, true) != enabled
+            || self.shared.config_choice(&self.shared.config_clip) != preferred_clip
+            || self.shared.config_bool(&self.shared.config_overlay, true) != overlay
+            || self
+                .shared
+                .config_bool(&self.shared.config_slow_motion, true)
+                != slow_motion
+        {
+            return Err("scenario config readback differed".to_owned());
+        }
+        self.set_ammo_impl(ammo)
+    }
+
+    fn set_ammo(&mut self, ammo: i32) -> Result<(), String> {
+        self.set_ammo_impl(ammo)
+    }
+
+    fn tagged_dummies(&mut self) -> Vec<DummyIdentity> {
+        // SAFETY: read-only handle/tag/serial enumeration; no handle ownership.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            self.shared
+                .natives
+                .nearby_peds(player)
+                .into_iter()
+                .filter(|candidate| {
+                    self.shared.natives.exists_checked(*candidate) == Some(true)
+                        && self.runtime.is_test_dummy(self.shared, *candidate)
+                })
+                .map(|handle| DummyIdentity {
+                    handle,
+                    serial: self.runtime.test_dummy_serial(self.shared, handle),
+                })
+                .collect()
+        }
+    }
+
+    fn actor_exists(&mut self, actor: Handle) -> Option<bool> {
+        // SAFETY: script-thread existence query; uncertainty stays unknown.
+        unsafe { self.shared.natives.exists_checked(actor) }
+    }
+
+    fn request_dummy(&mut self, facing_away: bool) -> Result<u32, String> {
+        // SAFETY: script-thread worker request path; no native dummy deletion.
+        unsafe {
+            match self
+                .runtime
+                .request_test_dummy(self.shared, true, facing_away)
+            {
+                Ok(true) => Ok(self.runtime.dummy_request_serial),
+                Ok(false) => Err(self.runtime.status.clone()),
+                Err(error) => Err(error.to_string()),
+            }
+        }
+    }
+
+    fn request_delete_dummy(&mut self, serial: u32) -> Result<(), String> {
+        // Serial-scoped worker request; true means transport only.
+        if self.runtime.emit_dummy_delete(self.shared, serial) {
+            Ok(())
+        } else {
+            Err(self.runtime.status.clone())
+        }
+    }
+
+    fn target_live(&mut self, target: Handle) -> bool {
+        // SAFETY: reuse production target validity on the script thread.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            self.shared.natives.exists_checked(target) == Some(true)
+                && self.shared.natives.dead_checked(target) == Some(false)
+                && self.runtime.valid_target(self.shared, target, player)
+        }
+    }
+
+    fn orientation(&mut self, target: Handle) -> i32 {
+        // SAFETY: reuse production orientation calculation on the script thread.
+        unsafe {
+            let player = self.shared.natives.player_ped();
+            self.runtime.orientation(self.shared, player, target)
+        }
+    }
+
+    fn try_start(
+        &mut self,
+        expected: &ValidationStart,
+        throw_mode: bool,
+    ) -> Result<StartOutcome, String> {
+        // SAFETY: reuses production setup/selection/placement/bone mapping with
+        // the complete expected context and no unconstrained second search.
+        unsafe {
+            self.runtime
+                .try_start_validated(self.shared, expected, throw_mode)
+        }
+    }
+
+    fn shot_guard(&mut self, expected: &ValidationStart, delta: f32) -> ShotGuard {
+        // SAFETY: script-thread read-only context checks and resource lookup.
+        unsafe {
+            let context = expected.shot_context();
+            let gate = evaluate_shot_gate(
+                &context,
+                self.runtime.shot_observation(self.shared, &context),
+            );
+            let (pending, next_lethal) = self.runtime.shot_timing(self.shared, delta);
+            ShotGuard {
+                gate,
+                pending,
+                next_lethal,
+                fallback_pending: self.runtime.lethal_pending,
+            }
+        }
+    }
+
+    fn sequence_tick(&mut self, input: ValidationInput, delta: f32) -> Result<(), String> {
+        let input = InputState::from(input);
+        // SAFETY: this is the same real input/update/fire/ammo path as manual play.
+        unsafe {
+            self.runtime
+                .update_sequence(self.shared, &input, delta)
+                .map_err(|error| error.to_string())
+        }
+    }
+
+    fn cleanup(&mut self, reason: &str) -> Result<(), String> {
+        // SAFETY: every production driver cleanup is on the script thread.
+        unsafe {
+            self.runtime.cleanup(self.shared, reason);
+        }
+        if let Some(error) = self.runtime.cleanup_error.take() {
+            return Err(error);
+        }
+        if self.runtime.sequence_active {
+            return Err("sequence remained active after cleanup".to_owned());
+        }
+        if matches!(
+            self.runtime.last_time_scale_result,
+            Some(TimeScaleResult::Invalid | TimeScaleResult::WriteFailed)
+        ) {
+            return Err(format!(
+                "time-scale restoration was not verified: {:?}",
+                self.runtime.last_time_scale_result
+            ));
+        }
+        Ok(())
+    }
+
+    fn restoration_limit(&mut self) -> Option<String> {
+        Some("freeze/invincible/ragdoll/event-flag readback is unavailable; off-script native restoration is not guaranteed".to_owned())
+    }
+}
+
+unsafe fn shared_target_exists(shared: &Shared, target: Handle) -> Option<bool> {
+    if target.valid() {
+        shared.natives.exists_checked(target)
+    } else {
+        None
     }
 }
 
@@ -1605,6 +2693,7 @@ impl Runtime {
             self.transition_active = true;
             self.transition_time = 0.0;
         }
+        self.ground = ground_for_transition(self.mode, next, self.ground);
         self.mode = next;
         self.motion_diagnostic_pending = true;
         self.state_time = 0.0;
@@ -1668,10 +2757,20 @@ impl Runtime {
         }
         match self.mode {
             Mode::Hold => {
-                if input.execute || input.accept {
-                    self.begin_hold_execution(shared, false);
-                } else if input.throw_pressed || input.down {
-                    self.set_mode(shared, Mode::Down);
+                match hold_input_action(
+                    self.ground,
+                    input.execute || input.accept,
+                    input.throw_pressed || input.down,
+                ) {
+                    HoldInputAction::StandingFinish => {
+                        self.begin_hold_execution(shared, false);
+                    }
+                    HoldInputAction::GroundFinish => {
+                        self.begin_hold_execution(shared, true);
+                    }
+                    HoldInputAction::Down => self.set_mode(shared, Mode::Down),
+                    HoldInputAction::Up => self.set_mode(shared, Mode::Up),
+                    HoldInputAction::None => {}
                 }
             }
             Mode::Down => {
@@ -1690,7 +2789,6 @@ impl Runtime {
             self.cleanup(shared, "Out of ammo. Gun Fu lets them go");
             return;
         }
-        self.ground = ground;
         self.set_mode(
             shared,
             if ground {
@@ -1715,8 +2813,7 @@ impl Runtime {
                 }
                 let fired = self.next_shot;
                 let shot = clip.shot_slots[fired as usize];
-                self.fire_shot(shared, shot);
-                if !self.sequence_active {
+                if !self.fire_shot(shared, shot) || !self.sequence_active {
                     return Ok(());
                 }
                 self.next_shot = self.next_shot.wrapping_add(1);
@@ -1801,8 +2898,7 @@ impl Runtime {
                 return Ok(());
             }
             let shot = hold.shot_slots[self.next_shot as usize];
-            self.fire_shot(shared, shot);
-            if !self.sequence_active {
+            if !self.fire_shot(shared, shot) || !self.sequence_active {
                 return Ok(());
             }
             self.next_shot = self.next_shot.wrapping_add(1);
@@ -1920,17 +3016,63 @@ impl Runtime {
         fallback
     }
 
-    unsafe fn fire_shot(&mut self, shared: &Shared, shot: Shot) {
+    unsafe fn fire_shot(&mut self, shared: &Shared, shot: Shot) -> bool {
+        let Some(context) = self.shot_context else {
+            self.cleanup(shared, "Shot cancelled: expected context is missing");
+            return false;
+        };
+        macro_rules! shot_write {
+            ($expression:expr, $name:expr) => {{
+                match evaluate_shot_gate(&context, self.shot_observation(shared, &context)) {
+                    ShotGate::Allow => {}
+                    ShotGate::ActualDeath => {
+                        self.lethal_pending = false;
+                        self.cleanup(shared, "Shot cancelled: target is actually dead");
+                        return false;
+                    }
+                    ShotGate::Cancel(reason) => {
+                        self.lethal_pending = false;
+                        self.cleanup(shared, &format!("Shot cancelled: {reason}"));
+                        return false;
+                    }
+                }
+                if !$expression {
+                    let reason = format!("Shot native invocation failed: {}", $name);
+                    self.lethal_pending = false;
+                    self.cleanup(shared, &reason);
+                    return false;
+                }
+            }};
+        }
+
         if !shared.natives.weapon_ready(self.player) {
-            shared.natives.refill_current_weapon(self.player);
+            if context.serial.is_some() {
+                self.cleanup(
+                    shared,
+                    "Shot cancelled: validation weapon is not ready; refill forbidden",
+                );
+                return false;
+            }
+            shot_write!(shared.natives.refill_current_weapon(self.player), "refill");
+        }
+        match evaluate_shot_gate(&context, self.shot_observation(shared, &context)) {
+            ShotGate::Allow => {}
+            ShotGate::ActualDeath => {
+                self.cleanup(shared, "Shot cancelled: target is actually dead");
+                return false;
+            }
+            ShotGate::Cancel(reason) => {
+                self.cleanup(shared, &format!("Shot cancelled: {reason}"));
+                return false;
+            }
         }
         if !self.account_ammo(shared, true) {
             self.cleanup(shared, "Ammo could not be read; shot cancelled");
-            return;
+            return false;
         }
         let Some(before) = self.ammo(shared) else {
             self.cleanup(shared, "Ammo could not be read; shot cancelled");
-            return;
+            return false;
         };
         self.ammo_before_shot = before;
         self.ammo_debt_active = before > 0;
@@ -1938,17 +3080,26 @@ impl Runtime {
         let remaining = (self.saved_health - self.damage_dealt).max(1);
         if shot.type_ == 1 {
             let low_health = remaining.clamp(1, 60);
-            shared
-                .natives
-                .set_max_health(self.target, self.saved_max_health);
-            shared.natives.set_health(self.target, low_health);
+            shot_write!(
+                shared
+                    .natives
+                    .set_max_health(self.target, self.saved_max_health),
+                "set_max_health"
+            );
+            shot_write!(
+                shared.natives.set_health(self.target, low_health),
+                "set_health"
+            );
             self.last_target_health = low_health;
-            shared.natives.clear_last_damage(self.target);
+            shot_write!(
+                shared.natives.clear_last_damage(self.target),
+                "clear_last_damage"
+            );
             self.lethal_pending = true;
             self.lethal_stage = 0;
             self.lethal_timer = 0.0;
         } else if self.shots_fired == 0 {
-            shared.natives.play_pain(self.target);
+            shot_write!(shared.natives.play_pain(self.target), "play_pain");
         }
         let mut bone_ok = false;
         let mut target_position =
@@ -1969,22 +3120,25 @@ impl Runtime {
             y: target_position.y + dy / length * 0.5,
             z: target_position.z + dz / length * 0.5,
         };
-        shared.natives.shoot_trigger(self.player, aim);
+        shot_write!(
+            shared.natives.shoot_trigger(self.player, aim),
+            "shoot_trigger"
+        );
         self.shots_fired += 1;
         self.status = if shot.type_ == 1 {
-            "Lethal shot fired.".to_owned()
+            "Lethal shot request accepted; outcome unverified.".to_owned()
         } else {
-            "Shot fired.".to_owned()
+            "Shot request accepted; outcome unverified.".to_owned()
         };
+        true
     }
 
     unsafe fn account_ammo(&mut self, shared: &Shared, force: bool) -> bool {
         if !self.ammo_debt_active {
             return true;
         }
-        if !self.player.valid() || !shared.natives.exists(self.player) {
-            self.ammo_debt_active = false;
-            return true;
+        if !self.player.valid() || shared.natives.exists_checked(self.player) != Some(true) {
+            return false;
         }
         if !force && self.ammo_debt_frames > 0 {
             self.ammo_debt_frames -= 1;
@@ -2000,19 +3154,31 @@ impl Runtime {
             return false;
         };
         if self.ammo_before_shot > 0 && current >= self.ammo_before_shot {
-            shared
+            let expected = self.ammo_before_shot - 1;
+            if !shared
                 .natives
-                .set_ammo(self.player, self.ammo_type, self.ammo_before_shot - 1);
+                .set_ammo(self.player, self.ammo_type, expected)
+                || self.ammo(shared) != Some(expected)
+            {
+                shared.log(
+                    LogLevel::Warn,
+                    "Gun Fu could not verify delayed ammo accounting",
+                );
+                return false;
+            }
         }
         self.ammo_debt_active = false;
         true
     }
 
     unsafe fn observe_target_damage(&mut self, shared: &Shared) {
-        if !shared.natives.exists(self.target) {
+        if shared.natives.exists_checked(self.target) != Some(true) {
             return;
         }
-        let current = shared.natives.health(self.target);
+        let Some(current) = shared.natives.health(self.target) else {
+            // Unknown health is neither zero nor proof of death/damage.
+            return;
+        };
         if current >= 0 && self.last_target_health > current {
             self.damage_dealt += self.last_target_health - current;
         }
@@ -2023,43 +3189,103 @@ impl Runtime {
         if !self.lethal_pending {
             return;
         }
-        if shared.natives.dead(self.target) {
-            self.lethal_pending = false;
+        let Some(context) = self.shot_context else {
+            self.cleanup(
+                shared,
+                "Lethal fallback cancelled: expected context is missing",
+            );
             return;
+        };
+        let gate = evaluate_shot_gate(&context, self.shot_observation(shared, &context));
+        let action = match lethal_stage_action(self.lethal_stage, self.lethal_timer, delta, gate) {
+            Ok(action) => action,
+            Err(reason) => {
+                self.lethal_pending = false;
+                self.cleanup(shared, &format!("Lethal fallback cancelled: {reason}"));
+                return;
+            }
+        };
+        match action {
+            LethalAction::Clear => {
+                self.lethal_pending = false;
+                self.lethal_stage = 0;
+                self.lethal_timer = 0.0;
+                return;
+            }
+            LethalAction::Wait => {
+                self.lethal_timer += delta;
+                return;
+            }
+            LethalAction::ShootBullet | LethalAction::Damage | LethalAction::SetHealth => {}
         }
-        self.lethal_timer += delta;
+
         let mut bone_ok = false;
         let mut target_position =
             shared
                 .natives
                 .bone_coords(self.target, joaat(b"SKEL_Head"), &mut bone_ok);
-        if !bone_ok {
+        if !bone_ok || !finite_vec(target_position) {
             target_position = shared.natives.coords(self.target);
             target_position.z += 1.4;
         }
-        if self.lethal_stage == 0 && self.lethal_timer >= 0.45 {
-            let muzzle = self.muzzle_position(shared);
-            shared.natives.shoot_bullet(
-                muzzle,
-                target_position,
-                5000,
-                self.weapon,
-                self.player,
-                true,
-            );
-            self.lethal_stage = 1;
-            self.lethal_timer = 0.0;
-        } else if self.lethal_stage == 1 && self.lethal_timer >= 0.35 {
-            shared
-                .natives
-                .damage(self.target, 5000, self.player, self.weapon);
-            self.lethal_stage = 2;
-            self.lethal_timer = 0.0;
-        } else if self.lethal_stage == 2 && self.lethal_timer >= 0.20 {
-            shared.natives.set_health(self.target, 0);
-            self.last_target_health = 0;
-            self.lethal_pending = false;
+        let muzzle = self.muzzle_position(shared);
+        macro_rules! lethal_write {
+            ($expression:expr, $name:expr) => {{
+                match evaluate_shot_gate(&context, self.shot_observation(shared, &context)) {
+                    ShotGate::Allow => {}
+                    ShotGate::ActualDeath => {
+                        self.lethal_pending = false;
+                        self.lethal_stage = 0;
+                        self.lethal_timer = 0.0;
+                        return;
+                    }
+                    ShotGate::Cancel(reason) => {
+                        self.lethal_pending = false;
+                        self.cleanup(shared, &format!("Lethal fallback cancelled: {reason}"));
+                        return;
+                    }
+                }
+                if !$expression {
+                    let reason = format!("Lethal native invocation failed: {}", $name);
+                    self.lethal_pending = false;
+                    self.cleanup(shared, &reason);
+                    return;
+                }
+            }};
         }
+        match action {
+            LethalAction::ShootBullet => {
+                lethal_write!(
+                    shared.natives.shoot_bullet(
+                        muzzle,
+                        target_position,
+                        5000,
+                        self.weapon,
+                        self.player,
+                        true,
+                    ),
+                    "shoot_bullet"
+                );
+                self.lethal_stage = 1;
+            }
+            LethalAction::Damage => {
+                lethal_write!(
+                    shared
+                        .natives
+                        .damage(self.target, 5000, self.player, self.weapon),
+                    "damage"
+                );
+                self.lethal_stage = 2;
+            }
+            LethalAction::SetHealth => {
+                lethal_write!(shared.natives.set_health(self.target, 0), "set_health");
+                // Invocation is not proof of death. Stage 3 waits for an
+                // independent dead query; no lethal success is logged here.
+                self.lethal_stage = 3;
+            }
+            LethalAction::Wait | LethalAction::Clear => unreachable!(),
+        }
+        self.lethal_timer = 0.0;
     }
 
     fn finish_cleanup(&mut self, reason: &str) {
@@ -2070,7 +3296,11 @@ impl Runtime {
         self.waiting = false;
         self.blend_active = false;
         self.fire_requested = false;
+        self.ground = false;
         self.lethal_pending = false;
+        self.lethal_stage = 0;
+        self.lethal_timer = 0.0;
+        self.shot_context = None;
         self.ammo_debt_active = false;
         self.sequence_time = 0.0;
         self.motion_diagnostic_pending = false;
@@ -2086,46 +3316,148 @@ impl Runtime {
     }
 
     unsafe fn cleanup(&mut self, shared: &Shared, reason: &str) {
+        if let Some(error) = self.cleanup_retry_blocked.clone() {
+            // The time-scale owner released an unreadable/failed value. Without
+            // a fresh ownership proof, retrying could overwrite another writer.
+            self.cleanup_error = Some(error);
+            return;
+        }
+        self.cleanup_error = None;
+        macro_rules! record_error {
+            ($message:expr) => {{
+                let message = $message;
+                if self.cleanup_error.is_none() {
+                    self.cleanup_error = Some(message.to_owned());
+                }
+            }};
+        }
+        macro_rules! cleanup_write {
+            ($expression:expr, $name:expr) => {{
+                if !$expression {
+                    record_error!(format!("cleanup native invocation failed: {}", $name));
+                }
+            }};
+        }
         self.restore_time_scale(shared);
+        let time_scale_result = self.last_time_scale_result;
+        if matches!(
+            time_scale_result,
+            Some(TimeScaleResult::Invalid | TimeScaleResult::WriteFailed)
+        ) {
+            let error =
+                "time-scale restoration was not verified; current value will not be overwritten";
+            if validation_time_scale_retry_blocked(self.validation.active(), time_scale_result) {
+                self.cleanup_retry_blocked = Some(error.to_owned());
+            }
+            record_error!(error);
+        }
         if self.sequence_active {
             let generation = shared.generation.load(Ordering::Acquire);
             shared.emit_clear(generation);
-            let _ = self.account_ammo(shared, true);
-            let player_exists = shared.natives.exists(self.player);
-            let target_exists = shared.natives.exists(self.target);
-            if player_exists && target_exists {
-                shared.natives.no_collision(self.player, self.target, false);
-                shared.natives.no_collision(self.target, self.player, false);
+            if !self.account_ammo(shared, true) {
+                record_error!("delayed ammo accounting could not be verified");
             }
-            if player_exists {
-                shared.natives.freeze(self.player, false);
-                shared.natives.invincible(self.player, false);
-                shared
-                    .natives
-                    .set_can_be_damaged(self.player, self.saved_player_can_damage);
+            let player_exists = shared.natives.exists_checked(self.player);
+            let target_exists = shared.natives.exists_checked(self.target);
+            if player_exists.is_none() {
+                record_error!("player existence is unknown during cleanup");
             }
-            if target_exists {
-                shared.natives.freeze(self.target, false);
-                shared.natives.can_ragdoll(self.target, true);
-                shared.natives.block_events(self.target, false);
-                shared.natives.keep_task(self.target, false);
-                shared
-                    .natives
-                    .set_can_be_damaged(self.target, self.saved_target_can_damage);
-                shared
-                    .natives
-                    .set_max_health(self.target, self.saved_max_health);
-                if !shared.natives.dead(self.target) {
-                    let restored = 1
-                        .max(self.saved_health - self.damage_dealt)
-                        .max((self.saved_max_health + 2) / 3);
-                    shared.natives.set_health(self.target, restored);
-                    shared.natives.clear_tasks(self.target);
+            if target_exists.is_none() {
+                record_error!("target existence is unknown during cleanup");
+            }
+            if player_exists == Some(true) && target_exists == Some(true) {
+                cleanup_write!(
+                    shared.natives.no_collision(self.player, self.target, false),
+                    "no_collision player"
+                );
+                cleanup_write!(
+                    shared.natives.no_collision(self.target, self.player, false),
+                    "no_collision target"
+                );
+            }
+            if player_exists == Some(true) {
+                cleanup_write!(shared.natives.freeze(self.player, false), "unfreeze player");
+                cleanup_write!(
+                    shared.natives.invincible(self.player, false),
+                    "player invincible"
+                );
+                cleanup_write!(
+                    shared
+                        .natives
+                        .set_can_be_damaged(self.player, self.saved_player_can_damage),
+                    "player damage flag"
+                );
+                if shared.natives.can_be_damaged(self.player) != Some(self.saved_player_can_damage)
+                {
+                    record_error!("player damage-flag readback differed");
+                }
+            }
+            if target_exists == Some(true) {
+                cleanup_write!(shared.natives.freeze(self.target, false), "unfreeze target");
+                cleanup_write!(
+                    shared.natives.can_ragdoll(self.target, true),
+                    "target ragdoll"
+                );
+                cleanup_write!(
+                    shared.natives.block_events(self.target, false),
+                    "target block_events"
+                );
+                cleanup_write!(
+                    shared.natives.keep_task(self.target, false),
+                    "target keep_task"
+                );
+                cleanup_write!(
+                    shared
+                        .natives
+                        .set_can_be_damaged(self.target, self.saved_target_can_damage),
+                    "target damage flag"
+                );
+                cleanup_write!(
+                    shared
+                        .natives
+                        .set_max_health(self.target, self.saved_max_health),
+                    "target max health"
+                );
+                if shared.natives.can_be_damaged(self.target) != Some(self.saved_target_can_damage)
+                {
+                    record_error!("target damage-flag readback differed");
+                }
+                if shared.natives.max_health(self.target) != Some(self.saved_max_health) {
+                    record_error!("target max-health readback differed");
+                }
+                match shared.natives.dead_checked(self.target) {
+                    Some(false) => {
+                        let restored = 1
+                            .max(self.saved_health - self.damage_dealt)
+                            .max((self.saved_max_health + 2) / 3);
+                        cleanup_write!(
+                            shared.natives.set_health(self.target, restored),
+                            "target health"
+                        );
+                        cleanup_write!(
+                            shared.natives.clear_tasks(self.target),
+                            "target clear_tasks"
+                        );
+                        if shared.natives.health(self.target) != Some(restored) {
+                            record_error!("target health readback differed");
+                        }
+                    }
+                    Some(true) => {}
+                    None => record_error!("target death state is unknown during cleanup"),
                 }
             }
             shared.log(LogLevel::Info, &format!("Gun Fu cleanup: {reason}"));
         }
-        self.finish_cleanup(reason);
+        if let Some(error) = &self.cleanup_error {
+            shared.log(LogLevel::Warn, error);
+        }
+        if cleanup_context_retained(self.validation.active(), self.cleanup_error.is_some()) {
+            // Validation retries need the original actor/health/flag context.
+            // Manual cleanup retains its original finish-on-error behavior.
+            self.status = reason.to_owned();
+        } else {
+            self.finish_cleanup(reason);
+        }
     }
 
     fn cleanup_off_script_thread(&mut self, shared: &Shared, reason: &str) {
@@ -2134,6 +3466,9 @@ impl Runtime {
         // script context. Keep all thread-safe event/state cleanup, and make
         // the unavoidable omitted native restoration visible in the log.
         if self.sequence_active {
+            self.cleanup_error = Some(
+                "off-script shutdown omitted native time-scale and actor restoration".to_owned(),
+            );
             shared.log(
                 LogLevel::Warn,
                 "Gun Fu shutdown is off the script thread; native time-scale and actor restoration skipped",
@@ -2146,17 +3481,69 @@ impl Runtime {
     }
 
     fn shutdown(&mut self, shared: &Shared) {
-        if self.sequence_active {
-            if shared.on_script_thread() {
+        shared.validation_requested.store(false, Ordering::Release);
+        let on_script = shared.on_script_thread();
+        let mut serials = self.validation.owned_serials();
+        let mut restoration_unverified = false;
+        if on_script {
+            if self.validation.active() {
+                self.cancel_validation(shared, CancellationSource::Shutdown, "mod unloaded");
+            }
+            if self.validation.cleanup_pending() {
+                restoration_unverified = true;
+                shared.log(
+                    LogLevel::Error,
+                    "Gun Fu validation shutdown cleanup is still pending; recovery is transferred to the scoped worker cleanup record and incomplete native restoration is UNVERIFIED",
+                );
+            }
+            if self.sequence_active {
                 // SAFETY: explicitly verified immediately before this cleanup.
                 unsafe { self.cleanup(shared, "mod unloaded") };
-            } else {
-                self.cleanup_off_script_thread(shared, "mod unloaded");
             }
+        } else if self.validation.active() || self.sequence_active {
+            restoration_unverified = true;
+            shared.log(
+                LogLevel::Error,
+                "Gun Fu shutdown is off the script thread; native time-scale, transform, ammo, and actor restoration is UNVERIFIED",
+            );
         }
+
+        if let Some(abandoned) = self.validation.abandon() {
+            restoration_unverified = true;
+            for serial in abandoned.serials {
+                if !serials.contains(&serial) {
+                    serials.push(serial);
+                }
+            }
+            let state = abandoned.saved;
+            let enabled = if abandoned.preserve_disabled {
+                false
+            } else {
+                state.enabled
+            };
+            shared.set_choice(&shared.config_clip, state.preferred_clip);
+            shared.set_bool(&shared.config_overlay, state.overlay);
+            shared.set_bool(&shared.config_slow_motion, state.slow_motion);
+            shared.set_bool(&shared.config_enabled, enabled);
+        }
+        if !on_script && self.sequence_active {
+            self.cleanup_off_script_thread(shared, "mod unloaded");
+        }
+        if self.dummy_request_serial != 0 && !serials.contains(&self.dummy_request_serial) {
+            serials.push(self.dummy_request_serial);
+        }
+
         let generation = shared.generation.load(Ordering::Acquire);
         shared.emit_clear(generation);
-        let _ = shared.emit_vise_event("gunfu.dummy.delete", "D1");
+        for serial in serials {
+            let _ = self.emit_dummy_delete(shared, serial);
+        }
+        if restoration_unverified {
+            self.status =
+                "Mod unloaded with native restoration UNVERIFIED; scoped worker cleanup requested."
+                    .to_owned();
+            shared.log(LogLevel::Error, &self.status);
+        }
         let subscription = shared.ready_subscription.load(Ordering::Acquire);
         if subscription != 0 && (shared.host.raw().events.unsubscribe as usize) != 0 {
             let _ = shared.host.events().unsubscribe(subscription);
@@ -2169,31 +3556,40 @@ impl Runtime {
         shared: &Shared,
         player_ready: bool,
         facing_away: bool,
-    ) -> PortResult<()> {
+    ) -> PortResult<bool> {
         if !shared.config_bool(&shared.config_enabled, true) {
-            return Ok(());
+            return Ok(false);
         }
         if self.sequence_active {
             self.status =
                 "Finish or release the current target before spawning a test dummy.".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         if !player_ready {
             self.status = "The player is not ready for a test scenario.".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         let player = shared.natives.player_ped();
         if !self.valid_player(shared, player) {
             self.status = "Get out of the vehicle and stand up first.".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         const MODELS: [u64; 3] = [
             0xb71c_a950_f8ea_dfe5,
             0x99aa_b817_c549_b47e,
             0xa761_2a34_7c55_134d,
         ];
-        let position = shared.natives.coords(player);
-        let heading = shared.natives.heading(player);
+        let (Some(position), Some(heading)) = (
+            shared.natives.coords_checked(player),
+            shared.natives.heading_checked(player),
+        ) else {
+            self.status = "Player transform could not be read for a test dummy.".to_owned();
+            return Ok(false);
+        };
+        if !finite_vec(position) || !heading.is_finite() {
+            self.status = "Player transform was non-finite for a test dummy.".to_owned();
+            return Ok(false);
+        }
         let forward = forward(heading);
         let mut spawn = Vec3 {
             x: position.x + forward.x * 1.8,
@@ -2209,10 +3605,15 @@ impl Runtime {
         if shared.natives.ground_z(probe, &mut ground) {
             spawn.z = ground;
         }
-        self.dummy_request_serial = self.dummy_request_serial.wrapping_add(1);
-        if self.dummy_request_serial == 0 {
-            self.dummy_request_serial = self.dummy_request_serial.wrapping_add(1);
+        let Some(next_serial) = self.dummy_request_serial.checked_add(1) else {
+            self.status = "Test dummy serial exhausted; reload before another spawn.".to_owned();
+            return Ok(false);
+        };
+        if next_serial == 0 || next_serial > i32::MAX as u32 {
+            self.status = "Test dummy serial exhausted; reload before another spawn.".to_owned();
+            return Ok(false);
         }
+        self.dummy_request_serial = next_serial;
         let dummy_heading = wrap_pi(heading + if facing_away { 0.0 } else { MOTION_PI });
         let model_index = self.dummy_model_index;
         self.dummy_model_index = self.dummy_model_index.wrapping_add(1);
@@ -2225,26 +3626,71 @@ impl Runtime {
         let encoded = encode_dummy_spawn_packet(&packet)?;
         if !shared.emit_vise_event("gunfu.dummy.spawn", &encoded) {
             self.status = "Could not send the test scenario to VISE.".to_owned();
-            return Ok(());
+            return Ok(false);
         }
         self.status = if facing_away {
             "Test dummy requested, facing away.".to_owned()
         } else {
             "Test dummy requested, facing you.".to_owned()
         };
-        Ok(())
+        Ok(true)
     }
 
-    unsafe fn delete_test_dummy(&mut self, shared: &Shared) {
+    /// Returns only whether the serial-scoped worker request was sent, never
+    /// deletion completion.  This method performs no native calls and is also
+    /// usable by the thread-safe shutdown event path.
+    fn emit_dummy_delete(&mut self, shared: &Shared, serial: u32) -> bool {
+        let encoded = match encode_dummy_delete_packet(&DummyDeletePacket { id: serial }) {
+            Ok(encoded) => encoded,
+            Err(error) => {
+                self.status = format!("Could not encode scoped test dummy deletion: {error}");
+                return false;
+            }
+        };
+        if !shared.emit_vise_event("gunfu.dummy.delete", &encoded) {
+            self.status =
+                format!("Could not send test dummy deletion for serial {serial} to VISE.");
+            return false;
+        }
+        self.status = format!("Test dummy deletion requested for serial {serial}.");
+        true
+    }
+
+    /// Returns only whether every required worker request was sent, never
+    /// deletion completion.  Unknown/untagged identities fail closed rather
+    /// than reintroducing an unscoped delete-all command.
+    unsafe fn delete_test_dummy(&mut self, shared: &Shared) -> bool {
         if self.sequence_active && self.is_test_dummy(shared, self.target) {
             self.status = "Finish or release the current test dummy first.".to_owned();
-            return;
+            return false;
         }
-        if !shared.emit_vise_event("gunfu.dummy.delete", "D1") {
-            self.status = "Could not send test dummy deletion to VISE.".to_owned();
-            return;
+        let player = shared.natives.player_ped();
+        let mut serials = Vec::new();
+        for candidate in shared.natives.nearby_peds(player) {
+            if !self.is_test_dummy(shared, candidate) {
+                continue;
+            }
+            let Some(serial) = self.test_dummy_serial(shared, candidate) else {
+                self.status =
+                    "Tagged dummy has no readable serial; scoped deletion refused.".to_owned();
+                return false;
+            };
+            if !serials.contains(&serial) {
+                serials.push(serial);
+            }
         }
-        self.status = "Test dummy deletion requested.".to_owned();
+        if self.dummy_request_serial != 0 && !serials.contains(&self.dummy_request_serial) {
+            serials.push(self.dummy_request_serial);
+        }
+        if serials.is_empty() {
+            self.status = "No serial-scoped test dummy request is known.".to_owned();
+            return false;
+        }
+        let mut sent = true;
+        for serial in serials {
+            sent &= self.emit_dummy_delete(shared, serial);
+        }
+        sent
     }
 
     fn draw_text(&self, shared: &Shared, text: &str, x: f32, y: f32, scale: f32, color: u32) {
@@ -2306,7 +3752,7 @@ impl Runtime {
             );
             self.draw_text(
                 shared,
-                "GUN FU 1.0.4 - native PengVIn port",
+                "GUN FU 0.1.0 - standalone",
                 x,
                 layout.row(0),
                 text_scale,
@@ -2352,6 +3798,7 @@ impl Runtime {
                 "Spawn test dummy: facing you".to_owned(),
                 "Spawn test dummy: facing away".to_owned(),
                 "Delete test dummy".to_owned(),
+                "Run sequential validation".to_owned(),
                 "Close".to_owned(),
             ];
             for (index, item) in items.iter().enumerate() {
@@ -2381,7 +3828,9 @@ impl Runtime {
             return;
         }
 
-        let last_row = if self.sequence_active && self.paused {
+        let last_row = if (self.sequence_active && self.paused)
+            || (!self.sequence_active && !self.validation.active())
+        {
             4
         } else {
             3
@@ -2409,10 +3858,14 @@ impl Runtime {
                 details.push_str(" - ");
                 details.push_str(&clip.display_name);
                 if self.waiting {
-                    let seconds =
-                        max_f32(0.0, SHOT_WAIT_SECONDS + SHOT_BLEND_SECONDS - self.wait_time)
-                            as i32;
-                    details.push_str(&format!(" - FIRE: click/RT ({seconds}s)"));
+                    if self.validation.active() {
+                        details.push_str(" - validation shot guarded");
+                    } else {
+                        let seconds =
+                            max_f32(0.0, SHOT_WAIT_SECONDS + SHOT_BLEND_SECONDS - self.wait_time)
+                                as i32;
+                        details.push_str(&format!(" - FIRE: click/RT ({seconds}s)"));
+                    }
                 }
             } else if matches!(self.mode, Mode::Hold | Mode::Down) {
                 details.push_str(if self.ground {
@@ -2448,6 +3901,23 @@ impl Runtime {
             if self.paused {
                 self.draw_text(shared, "PAUSED", x, layout.row(4), text_scale, warning);
             }
+        } else if self.validation.active() {
+            self.draw_text(
+                shared,
+                "Sequential validation active; real sequence input is gated",
+                x,
+                layout.row(2),
+                text_scale * 0.85,
+                foreground,
+            );
+            self.draw_text(
+                shared,
+                "Shift+T / LB+RB: cancel",
+                x,
+                layout.row(3),
+                text_scale * 0.85,
+                foreground,
+            );
         } else {
             self.draw_text(
                 shared,
@@ -2462,6 +3932,14 @@ impl Runtime {
                 "F7 / LB+View: menu and test scenario",
                 x,
                 layout.row(3),
+                text_scale * 0.85,
+                foreground,
+            );
+            self.draw_text(
+                shared,
+                "Shift+T / LB+RB: run sequential validation",
+                x,
+                layout.row(4),
                 text_scale * 0.85,
                 foreground,
             );
@@ -2626,6 +4104,22 @@ impl GunFuMod {
 
     fn register_inner(&self, host: Host) -> Result<(), String> {
         self.register_config();
+        let user = self as *const Self as usize;
+        let validation_action = host
+            .actions()
+            .action("sequential_validation", "Run sequential validation")
+            .description("Run the real Gun Fu state machine through deterministic sequential scenarios; press again to cancel.")
+            .default_key(KeyChord::new(VALIDATION_KEY, MOD_SHIFT))
+            .default_pad(PadChord::new(VALIDATION_PAD_MASK))
+            .consume(true)
+            .on_trigger(validation_action_callback, user)
+            .ok_or_else(|| {
+                "Gun Fu initialization failed: could not register sequential validation action"
+                    .to_owned()
+            })?;
+        self.shared
+            .validation_action_id
+            .store(validation_action, Ordering::Release);
         let resources = load_resources(&self.shared.mod_dir)
             .map_err(|error| format!("Gun Fu initialization failed: {error}"))?;
         if self.shared.resources.set(resources).is_err() {
@@ -2646,7 +4140,7 @@ impl GunFuMod {
             "Ready. Equip a pistol; F7 or LB+View opens the menu.".to_owned();
         self.shared.log(
             LogLevel::Info,
-            "Gun Fu 1.0.4 native port initialized; original ASI was not executed",
+            "Gun Fu 0.1.0 standalone initialized; original ASI was not executed",
         );
         Ok(())
     }
@@ -2658,9 +4152,13 @@ impl GunFuMod {
         // cannot escape the FFI callback or suppress the Port error report.
         let _ = catch_unwind(AssertUnwindSafe(|| {
             let mut runtime = lock_unpoison(&self.runtime);
-            if runtime.sequence_active {
-                // SAFETY: abort_with_error is only called from the tick boundary.
-                unsafe { runtime.cleanup(&shared, "port error: sequence stopped") };
+            // SAFETY: abort_with_error is only called from the tick boundary.
+            unsafe {
+                runtime.cancel_active(
+                    &shared,
+                    CancellationSource::Error,
+                    "port error: sequence stopped",
+                );
             }
         }));
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -2694,6 +4192,7 @@ impl NativeMod for GunFuMod {
         }
         let raw = host.raw();
         if (raw.log as usize) == 0
+            || (raw.actions.register as usize) == 0
             || (raw.natives.invoke as usize) == 0
             || (raw.memory.read as usize) == 0
             || (raw.input.pad_state as usize) == 0
@@ -2772,6 +4271,28 @@ impl Drop for GunFuMod {
     }
 }
 
+unsafe extern "C" fn validation_action_callback(user: usize, _id: u32) {
+    if user == 0 {
+        return;
+    }
+    // SAFETY: register passes this stable NativeMod address and the host does
+    // not invoke action callbacks after mod destruction.
+    let this = unsafe { &*(user as *const GunFuMod) };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        this.shared
+            .validation_requested
+            .store(true, Ordering::Release);
+    }));
+    if let Err(payload) = outcome {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            this.shared.log(
+                LogLevel::Error,
+                &format!("panic in Gun Fu validation action: {}", panic_text(payload)),
+            );
+        }));
+    }
+}
+
 unsafe extern "C" fn config_button_callback(user: usize, id: ConfigId) {
     if user == 0 {
         return;
@@ -2800,4 +4321,105 @@ unsafe extern "C" fn vise_ready_callback(user: usize, _name: Utf8, _payload: Utf
     // Match the C++ ready callback's catch-all: registration/clear/generation
     // work is attempted in order and any panic is contained at this boundary.
     let _ = catch_unwind(AssertUnwindSafe(|| this.shared.on_vise_ready()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_cleanup_retry_policy_preserves_context_without_changing_manual_cleanup() {
+        assert!(cleanup_context_retained(true, true));
+        assert!(!cleanup_context_retained(true, false));
+        assert!(
+            !cleanup_context_retained(false, true),
+            "manual cleanup keeps its original finish-on-error behavior"
+        );
+        assert!(!cleanup_context_retained(false, false));
+
+        assert!(validation_time_scale_retry_blocked(
+            true,
+            Some(TimeScaleResult::Invalid)
+        ));
+        assert!(validation_time_scale_retry_blocked(
+            true,
+            Some(TimeScaleResult::WriteFailed)
+        ));
+        assert!(!validation_time_scale_retry_blocked(
+            true,
+            Some(TimeScaleResult::ExternalChange)
+        ));
+        assert!(!validation_time_scale_retry_blocked(
+            true,
+            Some(TimeScaleResult::Unchanged)
+        ));
+        assert!(!validation_time_scale_retry_blocked(
+            false,
+            Some(TimeScaleResult::Invalid)
+        ));
+        assert!(!validation_time_scale_retry_blocked(true, None));
+    }
+
+    #[test]
+    fn ground_transitions_keep_ground_hold_up_and_finish_routes_real() {
+        let mut ground = false;
+        ground = ground_for_transition(Mode::Throw, Mode::Hold, ground);
+        assert!(!ground);
+        ground = ground_for_transition(Mode::Hold, Mode::Down, ground);
+        assert!(ground);
+        ground = ground_for_transition(Mode::Down, Mode::Hold, ground);
+        assert!(
+            ground,
+            "completed Down must return to persistent ground Hold"
+        );
+        assert_eq!(hold_input_action(ground, false, true), HoldInputAction::Up);
+        assert_eq!(
+            hold_input_action(ground, true, false),
+            HoldInputAction::GroundFinish
+        );
+        ground = ground_for_transition(Mode::Hold, Mode::ExecuteG, ground);
+        assert!(ground);
+
+        ground = ground_for_transition(Mode::Hold, Mode::Up, true);
+        assert!(ground, "Up retains ground until the transition completes");
+        ground = ground_for_transition(Mode::Up, Mode::Hold, ground);
+        assert!(!ground, "completed Up returns to standing Hold");
+        assert_eq!(
+            hold_input_action(ground, false, true),
+            HoldInputAction::Down
+        );
+        assert_eq!(
+            hold_input_action(ground, true, false),
+            HoldInputAction::StandingFinish
+        );
+        assert!(!ground_for_transition(Mode::Hold, Mode::ExecuteS, true));
+    }
+
+    #[test]
+    fn pause_edge_and_paused_ticks_bar_sequence_input() {
+        assert_eq!(
+            sequence_tick_gate(false, false),
+            SequenceTickGate::RunInputAndUpdate
+        );
+        assert_eq!(
+            sequence_tick_gate(false, true),
+            SequenceTickGate::TogglePauseAndReturn
+        );
+        assert_eq!(
+            sequence_tick_gate(true, false),
+            SequenceTickGate::PausedReturn
+        );
+        assert_eq!(
+            sequence_tick_gate(true, true),
+            SequenceTickGate::TogglePauseAndReturn
+        );
+    }
+
+    #[test]
+    fn menu_close_tick_remains_consumed() {
+        assert!(menu_tick_consumed(true, false));
+        assert!(menu_tick_consumed(false, true), "closing tick is consumed");
+        assert!(menu_tick_consumed(true, true));
+        assert!(!menu_tick_consumed(false, false));
+    }
 }

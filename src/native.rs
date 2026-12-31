@@ -52,6 +52,10 @@ pub const fn pack_z(z: f32) -> u64 {
     z.to_bits() as u64
 }
 
+const fn finite_vec3(value: Vec3) -> bool {
+    value.x.is_finite() && value.y.is_finite() && value.z.is_finite()
+}
+
 /// Unpacks x/y from the low and high halves of cell zero and z from the low
 /// half of cell one. All other bits and result cells are ignored.
 pub const fn unpack_vec3(results: &[u64]) -> Vec3 {
@@ -236,19 +240,30 @@ impl Natives {
         }
     }
 
+    /// Returns `None` when the existence query itself could not be invoked.
+    /// Cleanup and shot guards must not mistake that uncertainty for removal.
+    ///
+    /// # Safety
+    /// Must be called on the title's script thread.
+    pub unsafe fn exists_checked(&self, entity: Handle) -> Option<bool> {
+        if !entity.valid() {
+            return Some(false);
+        }
+        let mut r = [0_u64; 4];
+        unsafe {
+            self.call(
+                Self::K_DOES_ENTITY_EXIST,
+                &[entity.lo, entity.hi],
+                Some(&mut r),
+            )
+        }
+        .then(|| r[0] != 0)
+    }
+
     /// # Safety
     /// Must be called on the title's script thread.
     pub unsafe fn exists(&self, entity: Handle) -> bool {
-        let mut r = [0_u64; 4];
-        entity.valid()
-            && unsafe {
-                self.call(
-                    Self::K_DOES_ENTITY_EXIST,
-                    &[entity.lo, entity.hi],
-                    Some(&mut r),
-                )
-            }
-            && r[0] != 0
+        unsafe { self.exists_checked(entity) }.unwrap_or(false)
     }
 
     /// # Safety
@@ -271,52 +286,63 @@ impl Natives {
         true
     }
 
+    /// Death is tri-state: an invocation failure is not evidence of life.
+    ///
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn dead(&self, entity: Handle) -> bool {
+    pub unsafe fn dead_checked(&self, entity: Handle) -> Option<bool> {
+        if !entity.valid() {
+            return None;
+        }
         let mut r = [0_u64; 4];
-        let called = unsafe {
+        unsafe {
             self.call(
                 Self::K_IS_ENTITY_DEAD,
                 &[entity.lo, entity.hi],
                 Some(&mut r),
             )
-        };
-        called && r[0] != 0
+        }
+        .then(|| r[0] != 0)
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn health(&self, entity: Handle) -> i32 {
+    pub unsafe fn dead(&self, entity: Handle) -> bool {
+        unsafe { self.dead_checked(entity) }.unwrap_or(false)
+    }
+
+    /// # Safety
+    /// Must be called on the title's script thread.
+    pub unsafe fn health(&self, entity: Handle) -> Option<i32> {
+        if !entity.valid() {
+            return None;
+        }
         let mut r = [0_u64; 4];
-        if unsafe {
+        unsafe {
             self.call(
                 Self::K_GET_ENTITY_HEALTH,
                 &[entity.lo, entity.hi],
                 Some(&mut r),
             )
-        } {
-            r[0] as i32
-        } else {
-            0
         }
+        .then(|| r[0] as i32)
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn max_health(&self, entity: Handle) -> i32 {
+    pub unsafe fn max_health(&self, entity: Handle) -> Option<i32> {
+        if !entity.valid() {
+            return None;
+        }
         let mut r = [0_u64; 4];
-        if unsafe {
+        unsafe {
             self.call(
                 Self::K_GET_ENTITY_MAX_HEALTH,
                 &[entity.lo, entity.hi],
                 Some(&mut r),
             )
-        } {
-            r[0] as i32
-        } else {
-            0
         }
+        .then(|| r[0] as i32)
     }
 
     /// # Safety
@@ -379,36 +405,42 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn coords(&self, entity: Handle) -> Vec3 {
+    pub unsafe fn coords_checked(&self, entity: Handle) -> Option<Vec3> {
         let mut r = [0_u64; 4];
-        if unsafe {
+        unsafe {
             self.call(
                 Self::K_GET_ENTITY_COORDS,
                 &[entity.lo, entity.hi, 0],
                 Some(&mut r),
             )
-        } {
-            unpack_vec3(&r)
-        } else {
-            Vec3::default()
         }
+        .then(|| unpack_vec3(&r))
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn heading(&self, entity: Handle) -> f32 {
+    pub unsafe fn coords(&self, entity: Handle) -> Vec3 {
+        unsafe { self.coords_checked(entity) }.unwrap_or_default()
+    }
+
+    /// # Safety
+    /// Must be called on the title's script thread.
+    pub unsafe fn heading_checked(&self, entity: Handle) -> Option<f32> {
         let mut r = [0_u64; 4];
-        if unsafe {
+        unsafe {
             self.call(
                 Self::K_GET_ENTITY_HEADING,
                 &[entity.lo, entity.hi],
                 Some(&mut r),
             )
-        } {
-            f32_value(r[0])
-        } else {
-            0.0
         }
+        .then(|| f32_value(r[0]))
+    }
+
+    /// # Safety
+    /// Must be called on the title's script thread.
+    pub unsafe fn heading(&self, entity: Handle) -> f32 {
+        unsafe { self.heading_checked(entity) }.unwrap_or(0.0)
     }
 
     /// # Safety
@@ -424,8 +456,16 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn set_coords_heading(&self, entity: Handle, position: Vec3, heading_radians: f32) {
-        let _ = unsafe {
+    pub unsafe fn set_coords_heading(
+        &self,
+        entity: Handle,
+        position: Vec3,
+        heading_radians: f32,
+    ) -> bool {
+        if !entity.valid() || !finite_vec3(position) || !heading_radians.is_finite() {
+            return false;
+        }
+        let coords_ok = unsafe {
             self.call(
                 Self::K_SET_ENTITY_COORDS_NO_OFFSET,
                 &[
@@ -441,13 +481,14 @@ impl Natives {
                 None,
             )
         };
-        let _ = unsafe {
+        let heading_ok = unsafe {
             self.call(
                 Self::K_SET_ENTITY_HEADING,
                 &[entity.lo, entity.hi, f32_bits(heading_radians)],
                 None,
             )
         };
+        coords_ok && heading_ok
     }
 
     /// # Safety
@@ -580,21 +621,22 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn set_ammo(&self, ped: Handle, type_: i32, count: i32) {
-        if type_ != 0 && count >= 0 {
-            let _ = unsafe {
-                self.call(
-                    Self::K_SET_AMMO,
-                    &[
-                        ped.lo,
-                        ped.hi,
-                        u64::from(type_ as u32),
-                        u64::from(count as u32),
-                        0,
-                    ],
-                    None,
-                )
-            };
+    pub unsafe fn set_ammo(&self, ped: Handle, type_: i32, count: i32) -> bool {
+        if type_ == 0 || count < 0 || !ped.valid() {
+            return false;
+        }
+        unsafe {
+            self.call(
+                Self::K_SET_AMMO,
+                &[
+                    ped.lo,
+                    ped.hi,
+                    u64::from(type_ as u32),
+                    u64::from(count as u32),
+                    0,
+                ],
+                None,
+            )
         }
     }
 
@@ -608,8 +650,8 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn refill_current_weapon(&self, ped: Handle) {
-        let _ = unsafe { self.call(Self::K_REFILL_CURRENT_WEAPON, &[ped.lo, ped.hi], None) };
+    pub unsafe fn refill_current_weapon(&self, ped: Handle) -> bool {
+        ped.valid() && unsafe { self.call(Self::K_REFILL_CURRENT_WEAPON, &[ped.lo, ped.hi], None) }
     }
 
     /// # Safety
@@ -691,20 +733,20 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn freeze(&self, entity: Handle, frozen: bool) {
-        unsafe { self.void_handle(Self::K_FREEZE_ENTITY, entity, frozen) };
+    pub unsafe fn freeze(&self, entity: Handle, frozen: bool) -> bool {
+        unsafe { self.void_handle(Self::K_FREEZE_ENTITY, entity, frozen) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn invincible(&self, entity: Handle, value: bool) {
-        unsafe { self.void_handle(Self::K_SET_INVINCIBLE, entity, value) };
+    pub unsafe fn invincible(&self, entity: Handle, value: bool) -> bool {
+        unsafe { self.void_handle(Self::K_SET_INVINCIBLE, entity, value) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn can_ragdoll(&self, entity: Handle, value: bool) {
-        unsafe { self.void_handle(Self::K_SET_CAN_RAGDOLL, entity, value) };
+    pub unsafe fn can_ragdoll(&self, entity: Handle, value: bool) -> bool {
+        unsafe { self.void_handle(Self::K_SET_CAN_RAGDOLL, entity, value) }
     }
 
     /// # Safety
@@ -715,94 +757,104 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn can_be_damaged(&self, entity: Handle) -> bool {
-        unsafe { self.flag(Self::K_GET_CAN_BE_DAMAGED, entity) }
+    pub unsafe fn can_be_damaged(&self, entity: Handle) -> Option<bool> {
+        unsafe { self.flag_checked(Self::K_GET_CAN_BE_DAMAGED, entity) }
     }
 
     /// Sets the damage flag. This is the C++ overloaded `can_be_damaged` setter.
     ///
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn set_can_be_damaged(&self, entity: Handle, value: bool) {
-        unsafe { self.void_handle(Self::K_SET_CAN_BE_DAMAGED, entity, value) };
+    pub unsafe fn set_can_be_damaged(&self, entity: Handle, value: bool) -> bool {
+        unsafe { self.void_handle(Self::K_SET_CAN_BE_DAMAGED, entity, value) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn no_collision(&self, entity: Handle, other: Handle, enabled: bool) {
-        let _ = unsafe {
-            self.call(
-                Self::K_NO_COLLISION,
-                &[entity.lo, entity.hi, other.lo, other.hi, enabled as u64],
-                None,
-            )
-        };
+    pub unsafe fn no_collision(&self, entity: Handle, other: Handle, enabled: bool) -> bool {
+        entity.valid()
+            && other.valid()
+            && unsafe {
+                self.call(
+                    Self::K_NO_COLLISION,
+                    &[entity.lo, entity.hi, other.lo, other.hi, enabled as u64],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn set_max_health(&self, entity: Handle, value: i32) {
-        let _ = unsafe {
-            self.call(
-                Self::K_SET_MAX_HEALTH,
-                &[entity.lo, entity.hi, u64::from(value as u32)],
-                None,
-            )
-        };
+    pub unsafe fn set_max_health(&self, entity: Handle, value: i32) -> bool {
+        entity.valid()
+            && value >= 0
+            && unsafe {
+                self.call(
+                    Self::K_SET_MAX_HEALTH,
+                    &[entity.lo, entity.hi, u64::from(value as u32)],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn set_health(&self, entity: Handle, value: i32) {
-        let _ = unsafe {
-            self.call(
-                Self::K_SET_HEALTH,
-                &[entity.lo, entity.hi, u64::from(value as u32), 0, 0, 0, 0],
-                None,
-            )
-        };
+    pub unsafe fn set_health(&self, entity: Handle, value: i32) -> bool {
+        entity.valid()
+            && value >= 0
+            && unsafe {
+                self.call(
+                    Self::K_SET_HEALTH,
+                    &[entity.lo, entity.hi, u64::from(value as u32), 0, 0, 0, 0],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn mission_entity(&self, entity: Handle) {
-        let _ = unsafe {
-            self.call(
-                Self::K_SET_MISSION_ENTITY,
-                &[entity.lo, entity.hi, 1, 1],
-                None,
-            )
-        };
+    pub unsafe fn mission_entity(&self, entity: Handle) -> bool {
+        entity.valid()
+            && unsafe {
+                self.call(
+                    Self::K_SET_MISSION_ENTITY,
+                    &[entity.lo, entity.hi, 1, 1],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn block_events(&self, entity: Handle, value: bool) {
-        unsafe { self.void_handle(Self::K_BLOCK_EVENTS, entity, value) };
+    pub unsafe fn block_events(&self, entity: Handle, value: bool) -> bool {
+        unsafe { self.void_handle(Self::K_BLOCK_EVENTS, entity, value) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn keep_task(&self, entity: Handle, value: bool) {
-        unsafe { self.void_handle(Self::K_KEEP_TASK, entity, value) };
+    pub unsafe fn keep_task(&self, entity: Handle, value: bool) -> bool {
+        unsafe { self.void_handle(Self::K_KEEP_TASK, entity, value) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn clear_tasks(&self, entity: Handle) {
-        let _ = unsafe { self.call(Self::K_CLEAR_TASKS, &[entity.lo, entity.hi, 1], None) };
+    pub unsafe fn clear_tasks(&self, entity: Handle) -> bool {
+        entity.valid()
+            && unsafe { self.call(Self::K_CLEAR_TASKS, &[entity.lo, entity.hi, 1], None) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn stand_still(&self, entity: Handle, duration_ms: i32) {
-        let _ = unsafe {
-            self.call(
-                Self::K_TASK_STAND_STILL,
-                &[entity.lo, entity.hi, u64::from(duration_ms as u32)],
-                None,
-            )
-        };
+    pub unsafe fn stand_still(&self, entity: Handle, duration_ms: i32) -> bool {
+        entity.valid()
+            && duration_ms >= 0
+            && unsafe {
+                self.call(
+                    Self::K_TASK_STAND_STILL,
+                    &[entity.lo, entity.hi, u64::from(duration_ms as u32)],
+                    None,
+                )
+            }
     }
 
     /// # Safety
@@ -849,23 +901,25 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn shoot_trigger(&self, shooter: Handle, position: Vec3) {
-        let _ = unsafe {
-            self.call(
-                Self::K_SHOOT_TRIGGER,
-                &[
-                    shooter.lo,
-                    shooter.hi,
-                    pack_xy(position.x, position.y),
-                    pack_z(position.z),
-                    1,
-                    f32_bits(-1.0),
-                    0,
-                    f32_bits(-1.0),
-                ],
-                None,
-            )
-        };
+    pub unsafe fn shoot_trigger(&self, shooter: Handle, position: Vec3) -> bool {
+        shooter.valid()
+            && finite_vec3(position)
+            && unsafe {
+                self.call(
+                    Self::K_SHOOT_TRIGGER,
+                    &[
+                        shooter.lo,
+                        shooter.hi,
+                        pack_xy(position.x, position.y),
+                        pack_z(position.z),
+                        1,
+                        f32_bits(-1.0),
+                        0,
+                        f32_bits(-1.0),
+                    ],
+                    None,
+                )
+            }
     }
 
     /// # Safety
@@ -878,66 +932,77 @@ impl Natives {
         weapon: u32,
         owner: Handle,
         audible: bool,
-    ) {
-        let _ = unsafe {
-            self.call(
-                Self::K_SHOOT_BULLET,
-                &[
-                    pack_xy(from.x, from.y),
-                    pack_z(from.z),
-                    pack_xy(to.x, to.y),
-                    pack_z(to.z),
-                    u64::from(damage_amount as u32),
-                    1,
-                    u64::from(weapon),
-                    owner.lo,
-                    owner.hi,
-                    audible as u64,
-                    f32_bits(-1.0),
-                    1,
-                ],
-                None,
-            )
-        };
+    ) -> bool {
+        owner.valid()
+            && weapon != 0
+            && damage_amount >= 0
+            && finite_vec3(from)
+            && finite_vec3(to)
+            && unsafe {
+                self.call(
+                    Self::K_SHOOT_BULLET,
+                    &[
+                        pack_xy(from.x, from.y),
+                        pack_z(from.z),
+                        pack_xy(to.x, to.y),
+                        pack_z(to.z),
+                        u64::from(damage_amount as u32),
+                        1,
+                        u64::from(weapon),
+                        owner.lo,
+                        owner.hi,
+                        audible as u64,
+                        f32_bits(-1.0),
+                        1,
+                    ],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn damage(&self, target: Handle, amount: i32, source: Handle, weapon: u32) {
-        let _ = unsafe {
-            self.call(
-                Self::K_APPLY_DAMAGE,
-                &[
-                    target.lo,
-                    target.hi,
-                    u64::from(amount as u32),
-                    0,
-                    source.lo,
-                    source.hi,
-                    0,
-                    u64::from(weapon),
-                ],
-                None,
-            )
-        };
+    pub unsafe fn damage(&self, target: Handle, amount: i32, source: Handle, weapon: u32) -> bool {
+        target.valid()
+            && source.valid()
+            && weapon != 0
+            && amount >= 0
+            && unsafe {
+                self.call(
+                    Self::K_APPLY_DAMAGE,
+                    &[
+                        target.lo,
+                        target.hi,
+                        u64::from(amount as u32),
+                        0,
+                        source.lo,
+                        source.hi,
+                        0,
+                        u64::from(weapon),
+                    ],
+                    None,
+                )
+            }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn clear_last_damage(&self, target: Handle) {
-        let _ = unsafe { self.call(Self::K_CLEAR_LAST_DAMAGE, &[target.lo, target.hi], None) };
+    pub unsafe fn clear_last_damage(&self, target: Handle) -> bool {
+        target.valid()
+            && unsafe { self.call(Self::K_CLEAR_LAST_DAMAGE, &[target.lo, target.hi], None) }
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    pub unsafe fn play_pain(&self, target: Handle) {
-        let _ = unsafe {
-            self.call(
-                Self::K_PLAY_PAIN,
-                &[target.lo, target.hi, 1, 0, 0, 0, 0],
-                None,
-            )
-        };
+    pub unsafe fn play_pain(&self, target: Handle) -> bool {
+        target.valid()
+            && unsafe {
+                self.call(
+                    Self::K_PLAY_PAIN,
+                    &[target.lo, target.hi, 1, 0, 0, 0, 0],
+                    None,
+                )
+            }
     }
 
     /// # Safety
@@ -960,17 +1025,22 @@ impl Natives {
 
     /// # Safety
     /// Must be called on the title's script thread.
-    unsafe fn flag(&self, hash: u64, entity: Handle) -> bool {
+    unsafe fn flag_checked(&self, hash: u64, entity: Handle) -> Option<bool> {
+        if !entity.valid() {
+            return Some(false);
+        }
         let mut r = [0_u64; 4];
-        entity.valid()
-            && unsafe { self.call(hash, &[entity.lo, entity.hi], Some(&mut r)) }
-            && r[0] != 0
+        unsafe { self.call(hash, &[entity.lo, entity.hi], Some(&mut r)) }.then(|| r[0] != 0)
+    }
+
+    unsafe fn flag(&self, hash: u64, entity: Handle) -> bool {
+        unsafe { self.flag_checked(hash, entity) }.unwrap_or(false)
     }
 
     /// # Safety
     /// Must be called on the title's script thread.
-    unsafe fn void_handle(&self, hash: u64, entity: Handle, value: bool) {
-        let _ = unsafe { self.call(hash, &[entity.lo, entity.hi, value as u64], None) };
+    unsafe fn void_handle(&self, hash: u64, entity: Handle, value: bool) -> bool {
+        entity.valid() && unsafe { self.call(hash, &[entity.lo, entity.hi, value as u64], None) }
     }
 
     const K_PLAYER_PED_ID: u64 = 0x6471_F11F_F69D_8A77;
@@ -1274,11 +1344,114 @@ mod tests {
             hi: 0x2222,
         };
 
-        assert_eq!(unsafe { natives.max_health(ped) }, 2000);
+        assert_eq!(unsafe { natives.max_health(ped) }, Some(2000));
         assert_call(mock.last_call(), GET_ENTITY_MAX_HEALTH, &[ped.lo, ped.hi]);
 
         unsafe { natives.clear_tasks(ped) };
         assert_call(mock.last_call(), CLEAR_TASKS, &[ped.lo, ped.hi, 1]);
+    }
+
+    #[test]
+    fn checked_queries_distinguish_invocation_failure_from_observed_values() {
+        let mut mock = MockHarness::new();
+        let natives = mock.natives();
+        let ped = Handle {
+            lo: 0x1111,
+            hi: 0x2222,
+        };
+
+        assert_eq!(unsafe { natives.exists_checked(ped) }, Some(false));
+        mock.state.force_exists = true;
+        assert_eq!(unsafe { natives.exists_checked(ped) }, Some(true));
+        mock.state.fail_hash = Natives::K_DOES_ENTITY_EXIST;
+        assert_eq!(unsafe { natives.exists_checked(ped) }, None);
+        mock.state.fail_hash = 0;
+
+        assert_eq!(unsafe { natives.dead_checked(ped) }, Some(false));
+        mock.state.custom_results = Some([1, 0, 0, 0]);
+        assert_eq!(unsafe { natives.dead_checked(ped) }, Some(true));
+        mock.state.fail_hash = Natives::K_IS_ENTITY_DEAD;
+        assert_eq!(unsafe { natives.dead_checked(ped) }, None);
+        mock.state.fail_hash = 0;
+        mock.state.custom_results = None;
+
+        assert_eq!(unsafe { natives.health(ped) }, Some(0));
+        mock.state.fail_hash = Natives::K_GET_ENTITY_HEALTH;
+        assert_eq!(unsafe { natives.health(ped) }, None);
+        mock.state.fail_hash = Natives::K_GET_ENTITY_MAX_HEALTH;
+        assert_eq!(unsafe { natives.max_health(ped) }, None);
+        mock.state.fail_hash = 0;
+
+        mock.state.custom_results = Some([1, 0, 0, 0]);
+        assert_eq!(unsafe { natives.can_be_damaged(ped) }, Some(true));
+        mock.state.fail_hash = Natives::K_GET_CAN_BE_DAMAGED;
+        assert_eq!(unsafe { natives.can_be_damaged(ped) }, None);
+        mock.state.fail_hash = 0;
+
+        mock.state.custom_results = Some([pack_xy(1.25, -2.5), f32_bits(3.75), f32_bits(0.5), 0]);
+        let coords = unsafe { natives.coords_checked(ped) }.unwrap();
+        assert_eq!(coords.x, 1.25);
+        assert_eq!(coords.y, -2.5);
+        assert_eq!(coords.z, 3.75);
+        mock.state.custom_results = Some([f32_bits(0.5), 0, 0, 0]);
+        assert_eq!(unsafe { natives.heading_checked(ped) }, Some(0.5));
+        mock.state.fail_hash = Natives::K_GET_ENTITY_COORDS;
+        assert_eq!(unsafe { natives.coords_checked(ped) }, None);
+        mock.state.fail_hash = Natives::K_GET_ENTITY_HEADING;
+        assert_eq!(unsafe { natives.heading_checked(ped) }, None);
+    }
+
+    #[test]
+    fn shot_and_restoration_mutations_propagate_invocation_failure() {
+        let mut mock = MockHarness::new();
+        let natives = mock.natives();
+        let ped = Handle {
+            lo: 0x1111,
+            hi: 0x2222,
+        };
+        let other = Handle {
+            lo: 0x3333,
+            hi: 0x4444,
+        };
+        let position = Vec3 {
+            x: 1.0,
+            y: 2.0,
+            z: 3.0,
+        };
+
+        assert!(unsafe { natives.shoot_trigger(ped, position) });
+        mock.state.fail_hash = Natives::K_SHOOT_TRIGGER;
+        assert!(!unsafe { natives.shoot_trigger(ped, position) });
+        mock.state.fail_hash = Natives::K_SHOOT_BULLET;
+        assert!(!unsafe { natives.shoot_bullet(position, position, 10, 7, ped, true) });
+        mock.state.fail_hash = Natives::K_APPLY_DAMAGE;
+        assert!(!unsafe { natives.damage(other, 10, ped, 7) });
+        mock.state.fail_hash = Natives::K_SET_HEALTH;
+        assert!(!unsafe { natives.set_health(other, 0) });
+        mock.state.fail_hash = Natives::K_SET_MAX_HEALTH;
+        assert!(!unsafe { natives.set_max_health(other, 2000) });
+        mock.state.fail_hash = Natives::K_SET_AMMO;
+        assert!(!unsafe { natives.set_ammo(ped, 9, 16) });
+        mock.state.fail_hash = Natives::K_SET_ENTITY_COORDS_NO_OFFSET;
+        assert!(!unsafe { natives.set_coords_heading(ped, position, 0.25) });
+        mock.state.fail_hash = Natives::K_SET_ENTITY_HEADING;
+        assert!(!unsafe { natives.set_coords_heading(ped, position, 0.25) });
+        mock.state.fail_hash = 0;
+
+        let call_count = mock.state.calls.len();
+        assert!(!unsafe {
+            natives.shoot_trigger(
+                ped,
+                Vec3 {
+                    x: f32::NAN,
+                    y: 0.0,
+                    z: 0.0,
+                },
+            )
+        });
+        assert!(!unsafe { natives.set_health(ped, -1) });
+        assert!(!unsafe { natives.set_ammo(ped, 9, -1) });
+        assert_eq!(mock.state.calls.len(), call_count);
     }
 
     #[test]
